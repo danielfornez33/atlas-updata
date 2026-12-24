@@ -33,6 +33,7 @@ import * as visitadores from './visitadores.js';
 import * as rates from './rates.js';
 import * as tenants from './tenants.js';
 import * as apiKeys from './apiKeys.js';
+import * as ai from './ai.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
@@ -1373,6 +1374,138 @@ export function createApiRouter(): Router {
         rows,
       });
       auth.recordAudit(req.user!, 'export.guard', `${scope} · ${rows} fila(s) · trace ${result.traceId}`);
+      res.json(result);
+    }),
+  );
+
+  /* --------------------- Asistente IA económico ------------------- */
+
+  const canUseAi = auth.requirePermission('dashboard.view');
+
+  async function buildAiContext(req: Request): Promise<{ context: ai.AiChatContext; canSeeErp: boolean }> {
+    const user = req.user!;
+    const tenantId = user.tenantId;
+    const tenant = tenants.getTenant(tenantId);
+    const wallet = commerce.getWalletSummary(user.id, user.roleId, tenantId);
+    const ratesPayload = await rates.getBcvRates(false).catch(() => null);
+    const canSeeErp = auth.hasAnyPermission(user, ['crm.view_all']);
+    const context: ai.AiChatContext = {
+      organization: {
+        id: tenantId,
+        name: tenant?.name ?? 'Organización',
+        slug: tenant?.slug ?? tenantId,
+      },
+      credits: {
+        planName: wallet.plan.name,
+        planPriceUsd: wallet.plan.priceUsd,
+        included: wallet.credits.included,
+        bonus: wallet.credits.bonus,
+        used: wallet.credits.used,
+        remaining: wallet.credits.remaining,
+        dailyRevealLimit: wallet.limits.dailyRevealLimit,
+        dailyExportRows: wallet.limits.dailyExportRows,
+        dailyCatalogRows: wallet.limits.dailyCatalogRows,
+        todayReveals: wallet.today.reveals,
+        todayExportRows: wallet.today.exportRows,
+        todayCatalogRows: wallet.today.catalogRows,
+        costs: { ...wallet.costs },
+      },
+      rates: {
+        usd: ratesPayload?.usd?.value ?? null,
+        eur: ratesPayload?.eur?.value ?? null,
+        updatedAt: ratesPayload?.updatedAt ?? null,
+        stale: Boolean(ratesPayload?.stale),
+      },
+      erp: {
+        scope: 'limited',
+        note: 'El rol del usuario no tiene permiso crm.view_all; no se incluyen ventas, cartera, clientes ni inventario.',
+      },
+    };
+    if (canSeeErp) {
+      const status = erp.getStatus(tenantId);
+      const snapshot = erp.getSnapshot(tenantId);
+      const today = erp.caracasToday();
+      const from = shiftFieldDay(today, -29);
+      const dashboard = erp.buildErpDashboard(snapshot, from, today, tenantId);
+      context.erp = {
+        scope: 'full',
+        source: status.settings.source,
+        originName: status.settings.originName,
+        originCode: status.settings.originCode,
+        lastSyncAt: status.settings.lastSyncAt,
+        snapshotVersion: status.settings.snapshotVersion,
+        counts: status.counts,
+        period: dashboard.range,
+        kpis: { ...dashboard.kpis },
+        topClients: dashboard.topClients.slice(0, 6).map((client) => ({
+          nombre: client.nombre,
+          zona: client.zona,
+          vendedor: client.vendedorNombre,
+          ventasUsd: client.ventasUsd,
+          carteraTotalUsd: client.carteraTotalUsd,
+          carteraVencidaUsd: client.carteraVencidaUsd,
+          diasSinCompra: client.diasSinCompra,
+        })),
+        topProducts: dashboard.topProducts.slice(0, 5).map((product) => ({
+          producto: product.producto,
+          unidades: product.unidades,
+          ingresosUsd: product.ingresosUsd,
+        })),
+        topSellers: dashboard.sellerRows.slice(0, 5).map((seller) => ({
+          nombre: seller.sellerName,
+          ventasUsd: seller.ventasUsd,
+          pedidos: seller.pedidos,
+          carteraVencidaUsd: seller.carteraVencidaUsd,
+        })),
+        lowStock: dashboard.inventory.items
+          .filter((item) => item.stockBajo)
+          .slice(0, 6)
+          .map((item) => ({
+            sku: item.sku,
+            producto: item.producto,
+            disponible: item.disponible,
+            minimo: item.minimo,
+          })),
+        expiring: dashboard.inventory.items
+          .filter((item) => item.diasParaVencer !== null && item.diasParaVencer <= 90)
+          .sort((a, b) => (a.diasParaVencer ?? 999) - (b.diasParaVencer ?? 999))
+          .slice(0, 6)
+          .map((item) => ({
+            sku: item.sku,
+            producto: item.producto,
+            vencimiento: item.proximoVencimiento,
+            dias: item.diasParaVencer,
+            cantidad: item.cantidadPorVencer,
+          })),
+        alerts: dashboard.alerts.slice(0, 6).map((alert) => ({
+          titulo: alert.titulo,
+          detalle: alert.detalle,
+          severidad: alert.severidad,
+          tipo: alert.tipo,
+        })),
+      };
+    }
+    return { context, canSeeErp };
+  }
+
+  router.get('/ai/status', canUseAi, (req, res) => {
+    res.json(ai.getAiStatus(req.user!.tenantId, req.user!.id));
+  });
+
+  router.post(
+    '/ai/chat',
+    canUseAi,
+    rateLimit('ai-chat', 20, 600, 'consultas al asistente IA'),
+    ah(async (req, res) => {
+      const { context, canSeeErp } = await buildAiContext(req);
+      const result = await ai.chatWithAi({
+        tenantId: req.user!.tenantId,
+        userId: req.user!.id,
+        question: req.body?.question,
+        history: req.body?.history,
+        context,
+        canSeeErp,
+      });
       res.json(result);
     }),
   );

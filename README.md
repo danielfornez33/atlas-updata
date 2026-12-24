@@ -59,6 +59,10 @@ Extras transversales:
   (`viewport-fit=cover` y `env(safe-area-inset-*)`), aviso de modo sin conexión, inputs sin zoom en iOS y tablas desplazables.
 - **API pública v1 para otras aplicaciones**: claves por organización (`upd_live_…`) con permisos granulares, hash SHA-256,
   rate limit por clave, cartera de contactos protegida por créditos y endpoints REST JSON documentados en Administración → API para apps.
+- **Asistente IA económico**: chat en lenguaje natural (`/asistente`) con OpenRouter y modelos de bajo costo (por defecto
+  `google/gemini-2.0-flash-lite-001`), sin modelos de última generación; si no hay clave o OpenRouter falla, responde en
+  modo local determinista con costo $0. Incluye límites diarios por usuario/organización, tope de tokens de salida,
+  historial acotado y estimación de costo por consulta.
 
 ---
 
@@ -68,6 +72,7 @@ Extras transversales:
 atlas-updata/
 ├─ server/                  BFF Express + TypeScript (tsx)
 │  ├─ src/apiKeys.ts        API pública v1: claves por organización, scopes, hash SHA-256 y rate limit
+│  ├─ src/ai.ts             Asistente IA económico: OpenRouter, respaldo local, cuotas, tokens y costo estimado
 │  ├─ src/source.ts         Cliente HTTP, caché TTL con deduplicación, reintentos y concurrencia
 │  ├─ src/catalog.ts        Sincronización y búsqueda del catálogo (32.882 entidades)
 │  ├─ src/localize.ts       Capa de vocabulario neutro (claves y textos)
@@ -181,8 +186,8 @@ pertenecen a la organización inicial **Droguería Vitalclinic** (`tnt_default`)
 ($49/mes, 250 créditos compartidos y hasta 8 vendedores); los vendedores no pagan ni tienen plan individual. Para restablecer
 el estado inicial de usuarios, roles, créditos, CRM, campo, organizaciones, integración ERP y auditoría: detén el servidor,
 elimina `server/data/auth.json`, `server/data/commerce.json`, `server/data/crm.json`, `server/data/field.json`,
-`server/data/erp.json`, `server/data/tenants.json`, `server/data/api_keys.json` y `server/data/.integration-secret`
-(junto con la carpeta `server/data/uploads/`), y vuelve a iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
+`server/data/erp.json`, `server/data/tenants.json`, `server/data/api_keys.json`, `server/data/ai_usage.json` y
+`server/data/.integration-secret` (junto con la carpeta `server/data/uploads/`), y vuelve a iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
 su usuario, las listas compartidas, sus rutas y sus visitas. El snapshot ERP de demostración se regenera automáticamente al
 primer acceso.
 
@@ -473,6 +478,31 @@ Revision` y `Medicina Veterinaria`.
 - **API**: `GET /api/visitadores/ranking` y `GET /api/visitadores/:cod` (rate limit 60–120/min, permiso
   `opportunities.view`).
 
+## Asistente IA económico (OpenRouter) y respaldo local
+
+La vista **Asistente IA** (`/asistente`, permiso `dashboard.view`) permite hacer preguntas en lenguaje natural sobre la
+operación de la organización, con respuestas breves basadas en su contexto real y con foco en **bajo costo**:
+
+- **Proveedor**: OpenRouter (`OPENROUTER_API_KEY`) con un modelo económico configurable mediante `OPENROUTER_MODEL`
+  (por defecto `google/gemini-2.0-flash-lite-001`; alternativas sugeridas: `openai/gpt-4o-mini`,
+  `meta-llama/llama-3.1-8b-instruct`). No se utilizan modelos de última generación ni planes premium.
+- **Modos (`AI_MODE`)**: `auto` (usa OpenRouter si hay clave y cae al respaldo local si falla), `local` (siempre
+  reglas locales, costo $0) y `openrouter` (exige la clave). Sin `OPENROUTER_API_KEY`, la app funciona en modo local.
+- **Contexto permitido**: plan y créditos de la organización, tasas BCV y, si el usuario tiene `crm.view_all`, el resumen
+  del tablero gerencial (últimos 30 días: KPIs, top clientes/productos/vendedores, stock bajo, vencimientos y alertas).
+  Sin ese permiso, el asistente no recibe ni revela ventas, cartera, clientes ni inventario. Nunca se envían credenciales,
+  claves API ni contactos no desbloqueados.
+- **Control de costos**: `AI_MAX_OUTPUT_TOKENS` (450 por defecto), `AI_TEMPERATURE` (0.2), `AI_MAX_HISTORY_MESSAGES` (6),
+  `AI_MAX_QUESTION_CHARS` (1200), cuotas diarias `AI_DAILY_REQUESTS_PER_USER` (40) y `AI_DAILY_REQUESTS_PER_TENANT` (200),
+  más el rate limit de 20 consultas/10 min por usuario. El costo estimado se calcula con `AI_INPUT_COST_PER_M` y
+  `AI_OUTPUT_COST_PER_M` (o con el `usage.cost` que devuelva OpenRouter) y se acumula por usuario/tenant en
+  `server/data/ai_usage.json` (sin guardar el texto de las conversaciones).
+- **Respaldo local**: responde con reglas en español sobre créditos, plan, tasas BCV, ventas, cartera vencida, farmacias
+  en riesgo, inventario y vendedores; indica cuando los datos son de demostración. Si OpenRouter falla en modo `auto`,
+  devuelve la respuesta local con una nota del incidente (sin costo).
+- **Endpoints web**: `GET /api/ai/status` (proveedor, modelo, límites y consumo del día) y `POST /api/ai/chat`
+  (`{ question, history }`). El historial solo acepta mensajes `user`/`assistant` y se recorta en el servidor.
+
 ## App de teléfono (PWA) y API pública v1
 
 ### Instalación y experiencia móvil
@@ -669,6 +699,8 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `GET/POST` | `/api/admin/tenants` | Listar organizaciones (superadmin ve todas) y crear una nueva organización (solo superadmin). |
 | `GET/PATCH` | `/api/admin/credits`, `/api/admin/credits/company`, `/api/admin/credits/costs` | Administración del plan único de la droguería, bolsa compartida de créditos, recargas, ciclo y tarifas (`admin.billing.view/manage`). |
 | `GET` | `/api/rates/bcv` | Tasas oficiales BCV de Dólar (USD) y Euro (EUR) en bolívares, con caché de 15 minutos y respaldo en disco (`server/data/rates.json`). |
+| `GET` | `/api/ai/status` | Estado del asistente: proveedor activo, modelo económico, límites, consumo diario y costo estimado. |
+| `POST` | `/api/ai/chat` | Pregunta en lenguaje natural al asistente (OpenRouter económico o respaldo local sin costo). |
 | `GET/POST/PATCH/DELETE` | `/api/admin/api-keys`, `/api/admin/api-keys/:id`, `/api/admin/api-keys/:id/rotate` | Gestión de claves de la API pública v1 por organización (`admin.integrations.view/manage`). |
 | `*` | `/api/v1/*` | API pública v1 autenticada con `Authorization: Bearer upd_live_…` o `x-api-key`, con scopes por clave y datos aislados por organización. |
 | `POST` | `/api/auth/login` | Inicia sesión y crea la cookie de sesión. |

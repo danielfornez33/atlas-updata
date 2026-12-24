@@ -1469,6 +1469,64 @@ export interface ApiKeysResponse {
   baseUrl: string;
 }
 
+export interface AiUsageCounters {
+  requests: number;
+  localAnswers: number;
+  promptTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface AiUsageSnapshot {
+  date: string;
+  user: AiUsageCounters;
+  tenant: AiUsageCounters;
+  limits: { perUser: number; perTenant: number };
+  remaining: { user: number; tenant: number };
+}
+
+export interface AiLimits {
+  maxOutputTokens: number;
+  temperature: number;
+  maxHistoryMessages: number;
+  maxQuestionChars: number;
+  dailyRequestsPerUser: number;
+  dailyRequestsPerTenant: number;
+  timeoutMs: number;
+  inputCostPerMillion: number;
+  outputCostPerMillion: number;
+}
+
+export interface AiStatus {
+  mode: 'auto' | 'local' | 'openrouter';
+  provider: 'openrouter' | 'local';
+  configured: boolean;
+  openRouterConfigured: boolean;
+  localFallbackEnabled: boolean;
+  model: string;
+  defaultModel: string;
+  modeLabel: string;
+  pricing: { inputPerMillion: number; outputPerMillion: number; note: string };
+  limits: AiLimits;
+  usage: AiUsageSnapshot;
+  cheapModels: Array<{ id: string; label: string; note: string }>;
+}
+
+export interface AiChatResult {
+  answer: string;
+  provider: 'openrouter' | 'local';
+  model: string;
+  usedFallback: boolean;
+  note: string | null;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+  };
+  today: AiUsageSnapshot;
+}
+
 export type ConnectorId = 'odoo' | 'woocommerce' | 'magento' | 'erpnext' | 'dolibarr' | 'sapb1' | 'sap_s4';
 
 export interface ConnectorFieldDef {

@@ -25,6 +25,7 @@ import AlertasPage from './pages/Alertas';
 import EnviosPage from './pages/Envios';
 import DatosPage from './pages/Datos';
 import AdminPage from './pages/Admin';
+import AsistentePage from './pages/Asistente';
 
 function NotFoundPage() {
   const navigate = useNavigate();
@@ -90,6 +91,7 @@ function AuthGate() {
           <Route path="listas" element={<Navigate to="/crm?tab=listas" replace />} />
           <Route path="alertas" element={<RequirePermission permission={['alerts.view', 'alerts.manage']}><AlertasPage /></RequirePermission>} />
           <Route path="envios" element={<RequirePermission permission="shipments.view"><EnviosPage /></RequirePermission>} />
+          <Route path="asistente" element={<RequirePermission permission="dashboard.view"><AsistentePage /></RequirePermission>} />
           <Route path="datos" element={<RequirePermission permission="data.view"><DatosPage /></RequirePermission>} />
           <Route
             path="admin"

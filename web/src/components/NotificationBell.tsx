@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AlertTriangle, Bell, CheckCheck, CheckCircle2, Info, RefreshCw, XCircle } from 'lucide-react';
+import { AlertTriangle, Bell, BellRing, CheckCheck, CheckCircle2, Info, RefreshCw, XCircle } from 'lucide-react';
 import { api } from '../lib/api';
 import { useClickOutside } from '../lib/hooks';
 import { cn, errorMessage, timeAgo } from '../lib/format';
 import type { NotificationKind, NotificationRecord } from '../lib/types';
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = window.atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) output[i] = raw.charCodeAt(i);
+  return output;
+}
 
 const KIND_META: Record<NotificationKind, { icon: typeof Info; className: string }> = {
   info: { icon: Info, className: 'text-sky-300' },
@@ -20,6 +29,10 @@ export function NotificationBell() {
   const [unread, setUnread] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pushSupported, setPushSupported] = useState(false);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState<string | null>(null);
   const ref = useClickOutside<HTMLDivElement>(() => setOpen(false));
   const loadedRef = useRef(false);
 
@@ -46,8 +59,63 @@ export function NotificationBell() {
   }, [load]);
 
   useEffect(() => {
-    if (open) void load(true);
+    if (!open) return;
+    void load(true);
+    const supported =
+      typeof window !== 'undefined' &&
+      'serviceWorker' in navigator &&
+      'PushManager' in window &&
+      'Notification' in window;
+    setPushSupported(supported);
+    if (supported) {
+      void navigator.serviceWorker.ready
+        .then((registration) => registration.pushManager.getSubscription())
+        .then((subscription) => setPushSubscribed(Boolean(subscription)))
+        .catch(() => setPushSubscribed(false));
+    }
   }, [open, load]);
+
+  const togglePush = async () => {
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      if (pushSubscribed) {
+        const subscription = await registration.pushManager.getSubscription();
+        if (subscription) {
+          await api.post('/push/unsubscribe', { endpoint: subscription.endpoint }).catch(() => undefined);
+          await subscription.unsubscribe();
+        }
+        setPushSubscribed(false);
+        setPushMessage('Avisos push desactivados en este dispositivo.');
+        return;
+      }
+      const permission = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setPushMessage('El navegador denegó el permiso de notificaciones.');
+        return;
+      }
+      const cfg = await api.get<{ enabled: boolean; publicKey: string }>('/push/public-key');
+      if (!cfg.enabled || !cfg.publicKey) {
+        setPushMessage('El servidor no tiene claves VAPID configuradas.');
+        return;
+      }
+      const existing = await registration.pushManager.getSubscription();
+      const subscription =
+        existing ??
+        (await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(cfg.publicKey) as BufferSource,
+        }));
+      await api.post('/push/subscribe', { subscription: subscription.toJSON() });
+      setPushSubscribed(true);
+      setPushMessage('Avisos push activados.');
+    } catch (err) {
+      setPushMessage(errorMessage(err));
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const markRead = async (item: NotificationRecord) => {
     if (!item.readAt) {
@@ -153,6 +221,24 @@ export function NotificationBell() {
               })
             )}
           </div>
+          {pushSupported && (
+            <div className="border-t border-line px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-mist-200">
+                    <BellRing className="h-3 w-3 text-signal" /> Avisos push en este dispositivo
+                  </div>
+                  <div className="mt-0.5 text-[10px] leading-snug text-mist-500">
+                    {pushMessage ?? (pushSubscribed ? 'Activados para esta cuenta' : 'Recibe alertas aunque la app esté cerrada')}
+                  </div>
+                </div>
+                <button type="button" className="btn btn-xs shrink-0" onClick={() => void togglePush()} disabled={pushBusy}>
+                  {pushBusy ? <RefreshCw className="h-3 w-3 animate-spin" /> : <BellRing className="h-3 w-3" />}
+                  {pushSubscribed ? 'Desactivar' : 'Activar'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

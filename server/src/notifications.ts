@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
+import * as push from './push.js';
 
 /* ------------------------------------------------------------------ */
 /* Centro de notificaciones por organización y usuario                  */
@@ -74,6 +75,14 @@ export function createNotification(input: {
   };
   store.items.unshift(record);
   persist();
+  void push
+    .sendPushToUsers([{ tenantId: record.tenantId, userId: record.userId }], {
+      title: record.title,
+      body: record.message,
+      link: record.link,
+      tag: record.id,
+    })
+    .catch(() => undefined);
   return record;
 }
 

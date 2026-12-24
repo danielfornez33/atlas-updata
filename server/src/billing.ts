@@ -218,6 +218,7 @@ export function getBillingSummary(tenantId: string) {
     payments: tenant.payments.slice().sort((a, b) => b.reportedAt.localeCompare(a.reportedAt)),
     instructions: getPaymentInstructions(),
     currency: 'USD' as const,
+    stripeEnabled: Boolean((process.env.STRIPE_SECRET_KEY || '').trim()),
   };
 }
 
@@ -395,4 +396,66 @@ export function voidInvoice(tenantId: string, invoiceId: string): BillingInvoice
   invoice.status = 'void';
   persist();
   return invoice;
+}
+
+export function markInvoicePaidExternally(
+  tenantId: string,
+  invoiceId: string,
+  input: { method?: BillingMethod; reference: string; actorName: string; notes?: string },
+) {
+  const tenant = ensureTenant(tenantId);
+  const invoice = tenant.invoices.find((item) => item.id === invoiceId || item.number === invoiceId);
+  if (!invoice) throw new HttpError(404, 'Factura no encontrada.');
+  if (invoice.status === 'paid') {
+    const plan = commerce.getPlan(invoice.planId);
+    return {
+      alreadyPaid: true,
+      payment: tenant.payments.find((item) => item.id === invoice.paymentId) ?? null,
+      invoice,
+      subscription: tenant.subscription,
+      planName: plan?.name ?? invoice.planId,
+    };
+  }
+  if (invoice.status === 'void') throw new HttpError(409, 'La factura está anulada.');
+  const plan = commerce.getPlan(invoice.planId);
+  if (!plan) throw new HttpError(422, 'El plan de la factura ya no existe.');
+  const now = nowIso();
+  const payment: BillingPayment = {
+    id: newId('pay'),
+    tenantId,
+    invoiceId: invoice.id,
+    invoiceNumber: invoice.number,
+    planId: invoice.planId,
+    amountUsd: invoice.amountUsd,
+    method: input.method ?? 'otro',
+    reference: input.reference.slice(0, 100),
+    notes: (input.notes ?? '').slice(0, 600),
+    status: 'approved',
+    reportedBy: 'stripe',
+    reportedByName: 'Stripe Checkout',
+    reportedAt: now,
+    reviewedBy: 'platform',
+    reviewedByName: input.actorName,
+    reviewedAt: now,
+    reviewNote: 'Pago confirmado automáticamente por Stripe',
+  };
+  tenant.payments.unshift(payment);
+  invoice.status = 'paid';
+  invoice.paidAt = now;
+  invoice.paymentId = payment.id;
+  commerce.setWalletPlan('company', undefined, plan.id, input.actorName, 'billing', tenantId);
+  tenant.subscription.planId = plan.id;
+  tenant.subscription.status = 'active';
+  tenant.subscription.autoRenew = true;
+  tenant.subscription.canceledAt = null;
+  tenant.subscription.updatedAt = now;
+  persist();
+  const wallet = commerce.getWalletSummary('company', undefined, tenantId);
+  return {
+    alreadyPaid: false,
+    payment,
+    invoice,
+    subscription: { ...tenant.subscription, plan: wallet.plan, period: wallet.period },
+    planName: plan.name,
+  };
 }

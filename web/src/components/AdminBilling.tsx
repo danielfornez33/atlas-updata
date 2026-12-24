@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -74,6 +74,18 @@ export function AdminBilling({
   const openInvoices = useMemo(() => (data?.invoices ?? []).filter((invoice) => invoice.status === 'open'), [data?.invoices]);
   const activeInvoice = openInvoices.find((invoice) => invoice.id === reportInvoiceId) ?? openInvoices[0] ?? null;
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const checkout = params.get('checkout');
+    if (!checkout) return;
+    if (checkout === 'success') toast('Pago recibido. Stripe confirmará la factura en unos segundos.', 'success');
+    if (checkout === 'cancel') toast('Pago con tarjeta cancelado.', 'info');
+    params.delete('checkout');
+    params.delete('invoice');
+    const query = params.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
+  }, [toast]);
+
   const loadPlatformPayments = async () => {
     setPaymentsLoading(true);
     try {
@@ -148,6 +160,21 @@ export function AdminBilling({
     } catch (error) {
       toast(errorMessage(error), 'error');
     } finally {
+      setBusy(null);
+    }
+  };
+
+  const payWithStripe = async () => {
+    if (!activeInvoice) return;
+    setBusy('stripe');
+    try {
+      const res = await api.post<{ id: string; url: string; invoiceId: string }>(
+        `/billing/invoices/${activeInvoice.id}/checkout-session`,
+        { ...(currentTenantId ? { tenantId: currentTenantId } : {}) },
+      );
+      if (res.url) window.location.href = res.url;
+    } catch (error) {
+      toast(errorMessage(error), 'error');
       setBusy(null);
     }
   };
@@ -340,7 +367,12 @@ export function AdminBilling({
                 <label htmlFor="billing-notes" className="label mb-1.5 block">Notas (opcional)</label>
                 <input id="billing-notes" className="input" value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Banco emisor, titular, último dígito, etc." maxLength={600} />
               </div>
-              <div className="flex justify-end md:col-span-2">
+              <div className="flex flex-wrap justify-end gap-2 md:col-span-2">
+                {data.stripeEnabled && (
+                  <button type="button" className="btn btn-sm" onClick={() => void payWithStripe()} disabled={busy !== null}>
+                    {busy === 'stripe' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CreditCard className="h-3.5 w-3.5" />} Pagar con tarjeta (Stripe)
+                  </button>
+                )}
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => void reportPayment()} disabled={busy !== null || reference.trim().length < 3}>
                   {busy === 'report' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />} Reportar pago
                 </button>

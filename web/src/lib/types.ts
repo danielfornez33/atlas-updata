@@ -1548,6 +1548,7 @@ export interface BillingSummary {
   payments: BillingPayment[];
   instructions: PaymentInstruction[];
   currency: 'USD';
+  stripeEnabled: boolean;
   methods: Array<{ id: string; label: string }>;
   tenant?: Tenant | null;
   tenants?: Tenant[];

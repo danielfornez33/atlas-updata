@@ -38,6 +38,8 @@ import * as notifications from './notifications.js';
 import * as webhooks from './webhooks.js';
 import * as billing from './billing.js';
 import * as mailer from './mailer.js';
+import * as push from './push.js';
+import * as stripe from './stripe.js';
 import { buildOpenApiSpec } from './openapi.js';
 import * as ai from './ai.js';
 import * as aiHistory from './aiHistory.js';
@@ -417,7 +419,7 @@ export function createApiRouter(): Router {
   // Protección CSRF por origen para mutaciones con sesión web (no aplica a API v1 ni push ERP).
   router.use((req, res, next) => {
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
-    if (req.path.startsWith('/v1') || req.path.startsWith('/integrations/') || req.path.startsWith('/auth/')) {
+    if (req.path.startsWith('/v1') || req.path.startsWith('/integrations/') || req.path.startsWith('/auth/') || req.path.startsWith('/webhooks/')) {
       return next();
     }
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
@@ -621,6 +623,68 @@ a{color:var(--green)}
         `Snapshot ERP ${result.version} (${keyTenant.name}): ${result.counts.cuentas} cuentas, ${result.counts.pedidos} pedidos, ${result.counts.cuentas_por_cobrar} CxC, ${result.counts.inventario} lotes`,
       );
       res.json({ ok: true, ...result });
+    }),
+  );
+
+  /* ------------------- Webhook de pagos Stripe --------------------- */
+
+  router.post(
+    '/webhooks/stripe',
+    ah(async (req, res) => {
+      const secret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
+      if (!stripe.isStripeConfigured() || !secret) {
+        throw new workspace.HttpError(503, 'Stripe no está configurado en el servidor.');
+      }
+      const signature = req.headers['stripe-signature'];
+      const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
+      if (typeof signature !== 'string' || !stripe.verifyStripeSignature(rawBody, signature, secret)) {
+        throw new workspace.HttpError(400, 'Firma de webhook de Stripe inválida.');
+      }
+      const event = (req.body ?? {}) as Record<string, unknown>;
+      const type = String(event.type ?? '');
+      if (type !== 'checkout.session.completed' && type !== 'checkout.session.async_payment_succeeded') {
+        res.json({ received: true, ignored: type });
+        return;
+      }
+      const data = event.data && typeof event.data === 'object' ? (event.data as Record<string, unknown>) : {};
+      const session = data.object && typeof data.object === 'object' ? (data.object as Record<string, unknown>) : {};
+      const metadata = session.metadata && typeof session.metadata === 'object' ? (session.metadata as Record<string, unknown>) : {};
+      const tenantId = String(metadata.tenantId ?? session.client_reference_id ?? '');
+      const invoiceId = String(metadata.invoiceId ?? session.client_reference_id ?? '');
+      const paymentStatus = String(session.payment_status ?? 'paid');
+      if (paymentStatus !== 'paid' && paymentStatus !== 'no_payment_required') {
+        res.json({ received: true, deferred: paymentStatus });
+        return;
+      }
+      if (!tenantId || !invoiceId) throw new workspace.HttpError(400, 'Sesión de Stripe sin metadata de factura.');
+      const tenant = tenants.getTenant(tenantId);
+      if (!tenant) throw new workspace.HttpError(404, 'Organización de la sesión de Stripe no encontrada.');
+      const result = billing.markInvoicePaidExternally(tenantId, invoiceId, {
+        method: 'otro',
+        reference: String(session.id ?? session.payment_intent ?? 'stripe'),
+        actorName: 'Stripe',
+        notes: `Pago con tarjeta confirmado por Stripe (${String(session.payment_intent ?? session.id ?? '')})`,
+      });
+      if (!result.alreadyPaid) {
+        auth.recordAudit(
+          null,
+          'billing.stripe_payment',
+          `Pago Stripe confirmado · ${tenant.name} · factura ${result.invoice.number} · USD ${result.invoice.amountUsd.toFixed(2)} · plan ${result.planName}`,
+        );
+        notifyBillingPeople(tenantId, '', {
+          title: 'Pago con tarjeta aprobado',
+          message: `Stripe confirmó el pago de USD ${result.invoice.amountUsd.toFixed(2)} (factura ${result.invoice.number}). Plan activo: ${result.planName}.`,
+          kind: 'success',
+        });
+        if (result.payment) {
+          void webhooks.dispatchEvent(tenantId, 'payment.approved', {
+            payment: result.payment,
+            invoice: result.invoice,
+            subscription: result.subscription,
+          });
+        }
+      }
+      res.json({ received: true });
     }),
   );
 
@@ -1025,6 +1089,28 @@ a{color:var(--green)}
   router.delete('/notifications', (req, res) => {
     notifications.clearNotifications(req.user!.tenantId, req.user!.id);
     res.json({ ok: true });
+  });
+
+  router.get('/push/public-key', (req, res) => {
+    const config = push.getPushPublicConfig();
+    res.json({ ...config, subscriptions: push.listPushSubscriptions(req.user!.tenantId, req.user!.id).length });
+  });
+
+  router.post('/push/subscribe', (req, res) => {
+    const record = push.subscribePush(
+      req.user!.tenantId,
+      req.user!.id,
+      (req.body ?? {}) as Record<string, unknown>,
+      String(req.headers['user-agent'] ?? ''),
+    );
+    res.status(201).json({ ok: true, id: record.id });
+  });
+
+  router.post('/push/unsubscribe', (req, res) => {
+    const endpoint = String(req.body?.endpoint ?? '').trim();
+    if (!endpoint) throw new workspace.HttpError(422, 'Indica el endpoint de la suscripción push.');
+    const removed = push.unsubscribePush(req.user!.tenantId, req.user!.id, endpoint);
+    res.json({ ok: true, removed });
   });
 
   /* ----------------------- Tasas oficiales BCV -------------------- */
@@ -2134,6 +2220,27 @@ a{color:var(--green)}
     void webhooks.dispatchEvent(tenantId, 'payment.reported', { payment: result.payment, invoice: result.invoice });
     res.status(201).json({ ...result, summary: billing.getBillingSummary(tenantId) });
   });
+
+  router.post('/billing/invoices/:invoiceId/checkout-session', canManageBilling, ah(async (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const invoiceRef = String(req.params.invoiceId);
+    const summary = billing.getBillingSummary(tenantId);
+    const invoice = summary.invoices.find((item) => item.id === invoiceRef || item.number === invoiceRef);
+    if (!invoice) throw new workspace.HttpError(404, 'Factura no encontrada.');
+    if (invoice.status !== 'open') throw new workspace.HttpError(409, 'La factura ya está pagada o anulada.');
+    const tenant = tenants.getTenant(tenantId);
+    const session = await stripe.createStripeCheckoutSession({
+      tenantId,
+      tenantName: tenant?.name ?? tenantId,
+      invoice,
+    });
+    auth.recordAudit(
+      req.user!,
+      'billing.stripe_checkout',
+      `Sesión de pago Stripe ${session.id} creada para factura ${invoice.number} (USD ${invoice.amountUsd.toFixed(2)})`,
+    );
+    res.json({ id: session.id, url: session.url, invoiceId: invoice.id });
+  }));
 
   router.post('/billing/invoices/:invoiceId/void', canManageBilling, (req, res) => {
     const tenantId = selectedTenantId(req, { allowBody: true });

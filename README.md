@@ -564,6 +564,9 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 - `POST /api/billing/change-plan`: genera factura de cambio o renovación (evita duplicar una factura abierta del mismo plan).
 - `POST /api/billing/invoices/:id/payments`: reporta el pago con método, referencia y notas; queda pendiente de revisión y
   notifica a los superadministradores.
+- **Stripe Checkout opcional**: con `STRIPE_SECRET_KEY` y `STRIPE_WEBHOOK_SECRET` aparece «Pagar con tarjeta (Stripe)» en
+  Administración → Facturación; `POST /api/billing/invoices/:id/checkout-session` crea la sesión y
+  `POST /api/webhooks/stripe` verifica la firma HMAC, marca la factura pagada y activa el plan automáticamente.
 - `GET /api/admin/billing/payments` y `POST /api/admin/billing/payments/:id/approve|reject`: solo superadministrador.
   Al aprobar se marca la factura pagada, se activa el plan contratado, se reinicia el ciclo/consumo de la bolsa compartida y
   se emiten notificaciones y webhooks.
@@ -574,6 +577,10 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 
 - **Notificaciones** (`/api/notifications`, `read-all`, `/:id/read`): campana en la barra superior con contador, lectura y
   enlaces directos. Se generan por facturas, pagos aprobados/rechazados y fallos de sincronización ERP.
+- **Notificaciones Push Web (VAPID)**: la campana permite activar avisos push en el dispositivo; se generan claves VAPID
+  automáticamente en `server/data/vapid.json` o se configuran con `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`/`VAPID_SUBJECT`.
+  Endpoints: `GET /api/push/public-key`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`. El service worker
+  `updata-shell-v8` maneja `push` y `notificationclick`.
 - **Webhooks** (`GET/POST /api/admin/webhooks`, `PATCH/DELETE /api/admin/webhooks/:id`, `/:id/test`, `/:id/rotate-secret`):
   suscripción por eventos (`invoice.created`, `payment.reported`, `payment.approved`, `payment.rejected`, `erp.sync.ok`,
   `erp.sync.error`, `user.invited`, `api_key.created`, `api_key.revoked`), secreto cifrado con AES-GCM y mostrado una vez,

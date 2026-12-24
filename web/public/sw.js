@@ -1,5 +1,5 @@
 /* Updata · Service Worker de la PWA (shell instalable + operación offline) */
-const CACHE = 'updata-shell-v7';
+const CACHE = 'updata-shell-v8';
 const CORE = [
   '/',
   '/index.html',
@@ -71,4 +71,45 @@ self.addEventListener('fetch', (event) => {
       }),
     );
   }
+});
+
+/* Notificaciones Push Web */
+self.addEventListener('push', (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    data = { title: 'Updata', body: event.data ? event.data.text() : '' };
+  }
+  const title = data.title || 'Updata';
+  const options = {
+    body: data.body || '',
+    icon: '/updata-icon.png',
+    badge: '/icon-192.png',
+    tag: data.tag || 'updata',
+    data: { url: data.url || '/' },
+  };
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const target = (event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil(
+    (async () => {
+      const windows = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of windows) {
+        if ('focus' in client) {
+          try {
+            if ('navigate' in client) await client.navigate(target);
+          } catch {
+            // conserva la ventana actual
+          }
+          return client.focus();
+        }
+      }
+      if (clients.openWindow) return clients.openWindow(target);
+      return undefined;
+    })(),
+  );
 });

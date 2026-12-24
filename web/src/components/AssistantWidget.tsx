@@ -159,9 +159,13 @@ export function AssistantWidget() {
         title="Asistente IA"
         className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-3 z-[44] flex h-12 w-12 items-center justify-center gap-2 rounded-full border border-signal/45 bg-abyss-900/95 text-mist-50 shadow-[var(--shadow-flyout)] backdrop-blur-xl transition-all hover:border-signal hover:bg-abyss-850 active:scale-95 sm:w-auto sm:justify-start sm:px-3.5 lg:bottom-5 lg:right-5"
       >
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-signal text-[#062004] shadow-[0_0_14px_rgba(76,232,41,0.35)]">
-          <Sparkles className="h-4 w-4" strokeWidth={2} />
-        </span>
+        <img
+          src="/updata-sidebar-icon.png"
+          alt=""
+          aria-hidden="true"
+          draggable={false}
+          className="h-8 w-auto shrink-0 select-none object-contain"
+        />
         <span className="hidden text-[12px] font-semibold sm:inline">Asistente IA</span>
       </button>
     );

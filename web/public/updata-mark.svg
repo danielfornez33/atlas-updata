@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 368" fill="none">
+  <defs>
+    <linearGradient id="updata-mark-g" x1="90" y1="10" x2="220" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#86ff63"/>
+      <stop offset="0.42" stop-color="#4ce829"/>
+      <stop offset="0.78" stop-color="#35d91f"/>
+      <stop offset="1" stop-color="#23bd12"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#updata-mark-g)" fill-rule="evenodd" clip-rule="evenodd" d="M100 8C138 50 208 102 254.9 167.2A126 126 0 1 1 70.4 134.7C64 98 78 44 100 8ZM224 234A76 76 0 1 0 72 234A76 76 0 1 0 224 234Z"/>
+</svg>

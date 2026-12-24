@@ -1,0 +1,2618 @@
+import './env.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Router, type NextFunction, type Request, type Response } from 'express';
+import {
+  ApiError,
+  cacheStatsSnapshot,
+  cached,
+  cachedGet,
+  isKeyConfigured,
+  upstreamStats,
+  type Query,
+} from './source.js';
+import {
+  catalogInfo,
+  ensureCatalog,
+  lookupCodes,
+  lookupCodesSync,
+  lookupName,
+  searchCatalog,
+  isExplorerEntityType,
+  type CatalogEntity,
+} from './catalog.js';
+import * as workspace from './workspace.js';
+import { evaluateAlerts } from './alerts.js';
+import { localizePayload } from './localize.js';
+import * as auth from './auth.js';
+import * as commerce from './commerce.js';
+import * as crm from './crm.js';
+import * as field from './field.js';
+import * as erp from './erp.js';
+import * as visitadores from './visitadores.js';
+import * as rates from './rates.js';
+import * as tenants from './tenants.js';
+import { attachEntityActivity } from './activity.js';
+import { getConnector, listConnectorDefs } from './connectors/index.js';
+
+const TTL = {
+  status: 60_000,
+  resumen: 120_000,
+  overview: 300_000,
+  details: 300_000,
+  analytics: 600_000,
+  guides: 120_000,
+};
+
+type Handler = (req: Request, res: Response, next: NextFunction) => Promise<unknown>;
+const ah = (fn: Handler) => (req: Request, res: Response, next: NextFunction) => {
+  Promise.resolve(fn(req, res, next)).catch(next);
+};
+
+function settleValue<T>(result: PromiseSettledResult<T>): T | null {
+  return result.status === 'fulfilled' ? result.value : null;
+}
+
+function firstString(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  return undefined;
+}
+
+function intParam(value: unknown, fallback: number, min: number, max: number): number {
+  const raw = Number(firstString(value));
+  if (!Number.isFinite(raw)) return fallback;
+  return Math.min(Math.max(Math.trunc(raw), min), max);
+}
+
+function codesFromQuery(value: unknown): string[] {
+  if (value === undefined) return [];
+  const list = Array.isArray(value) ? value : [value];
+  return list
+    .flatMap((item) => String(item).split(','))
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Resuelve el tenant activo para una petición administrativa.
+ * - Un usuario normal solo puede operar sobre su propia organización.
+ * - Un superadmin puede indicar `tenantId` por query o body (si no, su propia organización).
+ */
+function selectedTenantId(req: Request, opts: { allowBody?: boolean } = {}): string {
+  const user = req.user;
+  if (!user) throw new workspace.HttpError(401, 'Sesión requerida.');
+  const fromQuery = firstString(req.query.tenantId)?.trim();
+  const fromBody =
+    opts.allowBody && typeof req.body?.tenantId === 'string' ? (req.body.tenantId as string).trim() : undefined;
+  const requested = fromQuery || fromBody;
+  if (user.roleId !== 'superadmin') {
+    if (requested && requested !== user.tenantId) {
+      throw new workspace.HttpError(403, 'No puedes administrar otra organización.');
+    }
+    return user.tenantId;
+  }
+  if (!requested) return user.tenantId;
+  const tenant = tenants.getTenant(requested);
+  if (!tenant) throw new workspace.HttpError(404, 'Organización no encontrada.');
+  if (!tenant.active) throw new workspace.HttpError(403, 'La organización está inactiva.');
+  return tenant.id;
+}
+
+function visibleTenants(req: Request) {
+  const all = tenants.listTenants();
+  return req.user?.roleId === 'superadmin' ? all : all.filter((tenant) => tenant.id === req.user?.tenantId);
+}
+
+/* ------------------------------------------------------------------ */
+/* Construcción de inteligencia por entidad                            */
+/* ------------------------------------------------------------------ */
+
+async function buildIntel(cod: string, meses: number) {
+  const encoded = encodeURIComponent(cod);
+  const common = { meses };
+  const [analyticsR, scoreOR, scoreDR, benchOR, benchDR, catalogR] = await Promise.allSettled([
+    cachedGet('analytics/entities/' + encoded, common, TTL.overview),
+    cachedGet<{ items?: unknown[] }>(
+      'analytics/advanced/scores',
+      { rol: 'ORIGEN', meses, limite: 1, cod_sicms: [cod] },
+      TTL.analytics,
+    ),
+    cachedGet<{ items?: unknown[] }>(
+      'analytics/advanced/scores',
+      { rol: 'DESTINO', meses, limite: 1, cod_sicms: [cod] },
+      TTL.analytics,
+    ),
+    cachedGet('analytics/advanced/benchmark', { cod_sicm: cod, rol: 'ORIGEN', meses }, TTL.analytics),
+    cachedGet('analytics/advanced/benchmark', { cod_sicm: cod, rol: 'DESTINO', meses }, TTL.analytics),
+    lookupCodes([cod]).catch(() => [] as CatalogEntity[]),
+  ]);
+
+  const scoreO = settleValue(scoreOR) as { items?: unknown[] } | null;
+  const scoreD = settleValue(scoreDR) as { items?: unknown[] } | null;
+  const catalog = settleValue(catalogR) as CatalogEntity[] | null;
+
+  return {
+    cod_sicm: cod,
+    meses,
+    entity: catalog?.[0] ?? null,
+    analytics: settleValue(analyticsR),
+    scores: {
+      ORIGEN: scoreO?.items?.[0] ?? null,
+      DESTINO: scoreD?.items?.[0] ?? null,
+    },
+    benchmarks: {
+      ORIGEN: settleValue(benchOR),
+      DESTINO: settleValue(benchDR),
+    },
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Utilidades de dominio                                               */
+/* ------------------------------------------------------------------ */
+
+interface OverviewSeriesRow {
+  month: string;
+  rol: 'ORIGEN' | 'DESTINO';
+  guias: number;
+  unidades: number;
+  entidades_activas: number;
+}
+
+function summarizeOverview(series: OverviewSeriesRow[]) {
+  const byMonth = new Map<
+    string,
+    { month: string; guias: number; unidades: number; entidades_origen: number; entidades_destino: number }
+  >();
+  for (const row of series ?? []) {
+    const month = String(row.month ?? '').slice(0, 10);
+    if (!month) continue;
+    const entry =
+      byMonth.get(month) ?? { month, guias: 0, unidades: 0, entidades_origen: 0, entidades_destino: 0 };
+    entry.guias = row.guias ?? entry.guias;
+    entry.unidades = row.unidades ?? entry.unidades;
+    if (row.rol === 'ORIGEN') entry.entidades_origen = row.entidades_activas ?? 0;
+    if (row.rol === 'DESTINO') entry.entidades_destino = row.entidades_activas ?? 0;
+    byMonth.set(month, entry);
+  }
+  const months = [...byMonth.values()].sort((a, b) => a.month.localeCompare(b.month));
+  return { months, latest: months[months.length - 1] ?? null, prev: months[months.length - 2] ?? null };
+}
+
+const PROXY_WHITELIST: RegExp[] = [
+  /^analytics\/status$/,
+  /^analytics\/overview$/,
+  /^analytics\/overview-details$/,
+  /^analytics\/entities\/[A-Za-z0-9_-]+$/,
+  /^analytics\/opportunities\/[A-Za-z0-9_-]+$/,
+  /^analytics\/relationships\/(sow|churn|cross-sell)$/,
+  /^analytics\/pharmacy\/supply$/,
+  /^analytics\/pharmacy\/[A-Za-z0-9_-]+\/products$/,
+  /^analytics\/supplier\/[A-Za-z0-9_-]+\/(products|pharmacies|guides)$/,
+  /^analytics\/advanced\/(scores|benchmark|grafo|resiliencia|nodos-criticos|monopolio)$/,
+  /^analytics\/product-declines$/,
+];
+
+/** Traduce los parámetros neutros del frontend a los nombres que espera la fuente. */
+const QUERY_PARAM_MAP: Record<string, string> = {
+  cod_origen: 'cod_sicm_origen',
+  cod_destino: 'cod_sicm_destino',
+  cod_entidad: 'cod_sicm',
+  cod_entidades: 'cod_sicms',
+};
+
+function proxyTtl(path: string): number {
+  if (path === 'analytics/status') return TTL.status;
+  if (path === 'export/resumen') return TTL.resumen;
+  if (path === 'scraper/status') return 30_000;
+  if (path.startsWith('analytics/overview')) return TTL.overview;
+  if (path.startsWith('analytics/entities/')) return TTL.overview;
+  if (path.startsWith('analytics/advanced/')) return TTL.analytics;
+  if (path.startsWith('analytics/relationships/')) return TTL.analytics;
+  if (path.startsWith('analytics/')) return TTL.analytics;
+  return TTL.overview;
+}
+
+function toUpstreamQuery(raw: Request['query']): Query {
+  const out: Query = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const targetKey = QUERY_PARAM_MAP[key] ?? key;
+    if (typeof value === 'string') {
+      out[targetKey] = value;
+    } else if (Array.isArray(value)) {
+      const list = value.filter((v): v is string => typeof v === 'string');
+      if (list.length) out[targetKey] = list;
+    }
+  }
+  return out;
+}
+
+
+const ENTITY_PICKER_PERMISSIONS = [
+  'directory.view',
+  'network.view',
+  'opportunities.view',
+  'risk.view',
+  'compare.view',
+  'crm.view',
+  'crm.manage',
+  'alerts.view',
+  'alerts.manage',
+  'companies.view',
+];
+
+const PREMIUM_FIELDS = commerce.PREMIUM_FIELDS;
+
+/** Enmascara los campos premium: sin permiso se ocultan; con permiso solo se muestran si están desbloqueados con créditos. */
+function protectContacts<T>(value: T, user?: auth.PublicUser): T {
+  if (!user) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => protectContacts(item, user)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const source = value as Record<string, unknown>;
+    const output: Record<string, unknown> = {};
+    for (const [key, raw] of Object.entries(source)) output[key] = protectContacts(raw, user);
+    if ('cod_entidad' in output && PREMIUM_FIELDS.some((field) => field in output)) {
+      const cod = String(output.cod_entidad ?? '');
+      const canContacts = user.permissions.includes('contacts.view');
+      const locked: string[] = [];
+      if (!canContacts) {
+        for (const field of PREMIUM_FIELDS) if (field in output) output[field] = null;
+      } else {
+        const unlocked = new Set(commerce.getUnlockedFields(user.id, cod, user.tenantId));
+        for (const field of PREMIUM_FIELDS) {
+          if (!(field in output)) continue;
+          const raw = output[field];
+          if (typeof raw === 'string' && raw.trim() !== '') {
+            if (!unlocked.has(field)) {
+              locked.push(field);
+              output[field] = null;
+            }
+          } else if (raw === undefined) {
+            output[field] = null;
+          }
+        }
+      }
+      output.locked_fields = locked;
+    }
+    return output as T;
+  }
+  return value;
+}
+
+/* ---------------------- Límites de peticiones -------------------- */
+
+interface RateBucket {
+  hits: number[];
+  warnedAt: number;
+}
+
+const rateBuckets = new Map<string, RateBucket>();
+let lastRateCleanup = Date.now();
+
+function consumeRate(key: string, limit: number, windowMs: number): { allowed: boolean; retryAfter: number } {
+  const now = Date.now();
+  if (now - lastRateCleanup > 300_000) {
+    lastRateCleanup = now;
+    for (const [bucketKey, entry] of rateBuckets) {
+      if (!entry.hits.some((t) => now - t < 3_600_000)) rateBuckets.delete(bucketKey);
+    }
+  }
+  let entry = rateBuckets.get(key);
+  if (!entry) {
+    entry = { hits: [], warnedAt: 0 };
+    rateBuckets.set(key, entry);
+  }
+  entry.hits = entry.hits.filter((t) => now - t < windowMs);
+  if (entry.hits.length >= limit) {
+    const oldest = entry.hits[0] ?? now;
+    return { allowed: false, retryAfter: Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000)) };
+  }
+  entry.hits.push(now);
+  return { allowed: true, retryAfter: 0 };
+}
+
+function rateLimit(bucket: string, limit: number, windowSec: number, label: string) {
+  const windowMs = windowSec * 1000;
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const identity = req.user ? `user:${req.user.id}` : `ip:${req.ip ?? 'unknown'}`;
+    const key = `${identity}:${bucket}`;
+    const result = consumeRate(key, limit, windowMs);
+    if (!result.allowed) {
+      if (req.user) {
+        const entry = rateBuckets.get(key);
+        const now = Date.now();
+        if (entry && now - entry.warnedAt > 60_000) {
+          entry.warnedAt = now;
+          auth.recordAudit(req.user, 'security.rate_limit', `Límite excedido: ${label} (${limit} por ${windowSec}s)`);
+        }
+      }
+      res.setHeader('Retry-After', String(result.retryAfter));
+      res.status(429).json({
+        error: `Demasiadas solicitudes (${label}). Espera ${result.retryAfter}s antes de reintentar.`,
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function filteredWorkspace(req: Request) {
+  const ws = workspace.getWorkspace();
+  const canCrm = auth.hasAnyPermission(req.user, ['crm.view', 'crm.manage']);
+  const canAlerts = auth.hasAnyPermission(req.user, ['alerts.view', 'alerts.manage']);
+  return {
+    lists: canCrm ? ws.lists : [],
+    watchlist: canAlerts ? ws.watchlist : [],
+    rules: canAlerts ? ws.rules : [],
+  };
+}
+
+function marketPermissionsForPath(path: string): string[] {
+  if (path === 'analytics/status') return ['dashboard.view', 'data.view'];
+  if (path === 'analytics/overview' || path === 'analytics/overview-details') return ['dashboard.view'];
+  if (path.startsWith('analytics/entities/')) return ['companies.view'];
+  if (path.startsWith('analytics/opportunities/')) return ['opportunities.view'];
+  if (path === 'analytics/relationships/churn') return ['opportunities.view', 'risk.view'];
+  if (path.startsWith('analytics/relationships/')) return ['opportunities.view'];
+  if (path === 'analytics/pharmacy/supply' || path.startsWith('analytics/pharmacy/') || path.startsWith('analytics/supplier/')) {
+    return ['companies.view'];
+  }
+  if (path === 'analytics/advanced/scores') return ['screener.view'];
+  if (path === 'analytics/advanced/benchmark' || path === 'analytics/advanced/grafo') {
+    return ['companies.view', 'network.view', 'compare.view'];
+  }
+  if (
+    path.startsWith('analytics/advanced/') ||
+    path === 'analytics/product-declines'
+  ) {
+    return ['risk.view'];
+  }
+  return ['dashboard.view'];
+}
+
+/* ------------------------------------------------------------------ */
+/* Router                                                              */
+/* ------------------------------------------------------------------ */
+
+
+export function createApiRouter(): Router {
+  const router = Router();
+
+  // Todas las respuestas del BFF pasan por la capa de vocabulario neutro y
+  // se redactan los datos de contacto si el usuario no tiene el permiso.
+  router.use((req, res, next) => {
+    const originalJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      let payload = localizePayload(body);
+      const url = req.originalUrl || req.url || '';
+      const protect = Boolean(req.user) && !url.startsWith('/api/admin') && !url.startsWith('/api/auth');
+      if (protect) payload = protectContacts(payload, req.user);
+      return originalJson(payload);
+    }) as typeof res.json;
+    next();
+  });
+
+  router.use(auth.attachUser);
+
+  /* ------------------------ Autenticación pública ----------------- */
+
+  router.get('/health', (_req, res) => {
+    res.json({ status: 'ok', time: new Date().toISOString() });
+  });
+
+  router.post(
+    '/auth/login',
+    rateLimit('login', 20, 600, 'intentos de inicio de sesión'),
+    ah(async (req, res) => {
+      const email = String(req.body?.email ?? '').trim();
+      const password = String(req.body?.password ?? '');
+      if (!email || !password) throw new workspace.HttpError(422, 'Email y contraseña son obligatorios.');
+      const user = auth.loginUser(email, password);
+      const { token, maxAgeSec } = auth.startSession(user.id);
+      auth.setSessionCookie(res, token, maxAgeSec);
+      res.json({ user });
+    }),
+  );
+
+  router.get('/auth/me', (req, res) => {
+    res.json({ user: req.user ?? null });
+  });
+
+  router.post('/auth/logout', (req, res) => {
+    auth.logoutAudit(req.user);
+    if (req.authTokenHash) {
+      auth.endSession(req.authTokenHash);
+    } else {
+      const token = auth.extractRequestToken(req);
+      if (token) {
+        const resolved = auth.userFromToken(token);
+        if (resolved) auth.endSession(resolved.tokenHash);
+      }
+    }
+    auth.clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  /* ------------- Integración ERP: ingesta autenticada por clave ------- */
+  // Endpoint para que el ERP de la droguería (o un middleware) envíe su
+  // snapshot normalizado. No usa sesión de usuario: valida la clave de
+  // integración (header `x-integration-key` o Bearer) emitida por un admin.
+  router.post(
+    '/integrations/erp/snapshot',
+    rateLimit('erp-snapshot', 30, 60, 'sincronizaciones ERP'),
+    ah(async (req, res) => {
+      const headerKey = req.headers['x-integration-key'];
+      const authHeader = req.headers.authorization;
+      const token =
+        (typeof headerKey === 'string' ? headerKey : Array.isArray(headerKey) ? headerKey[0] : undefined) ??
+        (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice(7)
+          : undefined);
+      const tenantId = erp.resolveIntegrationKey(token);
+      const keyTenant = tenantId ? tenants.getTenant(tenantId) : null;
+      if (!tenantId || !keyTenant || !keyTenant.active) {
+        auth.recordAudit(null, 'integration.sync_denied', `Intento de sincronización ERP rechazado desde ${req.ip ?? 'IP desconocida'}`);
+        throw new workspace.HttpError(
+          401,
+          'Clave de integración inválida o no configurada. Genera una en Administración → Integraciones ERP.',
+        );
+      }
+      const result = erp.ingestSnapshot(req.body, 'erp-push', tenantId);
+      auth.recordAudit(
+        null,
+        'integration.sync_ok',
+        `Snapshot ERP ${result.version} (${keyTenant.name}): ${result.counts.cuentas} cuentas, ${result.counts.pedidos} pedidos, ${result.counts.cuentas_por_cobrar} CxC, ${result.counts.inventario} lotes`,
+      );
+      res.json({ ok: true, ...result });
+    }),
+  );
+
+  // A partir de aquí todas las rutas requieren sesión activa.
+  router.use(auth.requireAuth);
+  // Salvaguarda general contra scraping masivo
+  router.use(rateLimit('api', 300, 60, 'peticiones por minuto'));
+
+  router.post(
+    '/auth/password',
+    ah(async (req, res) => {
+      const currentPassword = String(req.body?.currentPassword ?? '');
+      const newPassword = String(req.body?.newPassword ?? '');
+      const user = auth.changeOwnPassword(req.user!.id, currentPassword, newPassword);
+      auth.endUserSessions(user.id);
+      const { token, maxAgeSec } = auth.startSession(user.id);
+      auth.setSessionCookie(res, token, maxAgeSec);
+      res.json({ user });
+    }),
+  );
+
+  /* ---------------------------- Sistema --------------------------- */
+
+  router.get('/meta', (_req, res) => {
+    res.json({
+      name: 'Updata BFF',
+      version: '1.0.0',
+      uptimeSec: Math.round(process.uptime()),
+      now: new Date().toISOString(),
+      config: {
+        keyConfigured: isKeyConfigured(),
+        cacheTtlMinutes: { status: 1, resumen: 2, overview: 5, analytics: 10 },
+      },
+      cache: cacheStatsSnapshot(),
+      upstream: upstreamStats(),
+      catalog: catalogInfo(),
+    });
+  });
+
+  /* ----------------------- Tasas oficiales BCV -------------------- */
+
+  router.get(
+    '/rates/bcv',
+    rateLimit('rates-bcv', 60, 60, 'consultas de tasas BCV'),
+    ah(async (req, res) => {
+      const force = firstString(req.query.refresh) === '1' && req.user?.roleId === 'superadmin';
+      res.json(await rates.getBcvRates(force));
+    }),
+  );
+
+  /* ------------------------ Resúmenes de mercado ------------------- */
+
+  router.get(
+    '/ticker',
+    ah(async (_req, res) => {
+      const data = await cached('bff:ticker', 90_000, async () => {
+        const [resumen, status, overview] = await Promise.all([
+          cachedGet<Record<string, unknown>>('export/resumen', {}, TTL.resumen),
+          cachedGet<Record<string, unknown>>('analytics/status', {}, TTL.status),
+          cachedGet<{ series?: OverviewSeriesRow[] }>('analytics/overview', { meses: 6 }, TTL.overview),
+        ]);
+        const summary = summarizeOverview(overview?.series ?? []);
+        return {
+          resumen,
+          status,
+          latest: summary.latest,
+          prev: summary.prev,
+          generatedAt: new Date().toISOString(),
+        };
+      });
+      res.json(data);
+    }),
+  );
+
+  router.get(
+    '/terminal',
+    auth.requirePermission('dashboard.view'),
+    ah(async (req, res) => {
+      const meses = intParam(req.query.meses, 6, 1, 24);
+      const [resumen, analyticsStatus, overview, detailsOrigen, detailsDestino] = await Promise.all([
+        cachedGet('export/resumen', {}, TTL.resumen).catch(() => null),
+        cachedGet('analytics/status', {}, TTL.status).catch(() => null),
+        cachedGet('analytics/overview', { meses }, TTL.overview).catch(() => null),
+        cachedGet('analytics/overview-details', { meses, rol: 'ORIGEN' }, TTL.details).catch(() => null),
+        cachedGet('analytics/overview-details', { meses, rol: 'DESTINO' }, TTL.details).catch(() => null),
+      ]);
+      res.json({
+        meses,
+        resumen,
+        analyticsStatus,
+        overview,
+        details: { ORIGEN: detailsOrigen, DESTINO: detailsDestino },
+        generatedAt: new Date().toISOString(),
+      });
+    }),
+  );
+
+  router.get(
+    '/datos',
+    auth.requirePermission('data.view'),
+    ah(async (_req, res) => {
+      const [resumen, analyticsStatus, scraper] = await Promise.all([
+        cachedGet('export/resumen', {}, TTL.resumen).catch(() => null),
+        cachedGet('analytics/status', {}, TTL.status).catch(() => null),
+        cachedGet('scraper/status', {}, 30_000).catch(() => null),
+      ]);
+      res.json({
+        resumen,
+        analyticsStatus,
+        scraper,
+        cache: cacheStatsSnapshot(),
+        upstream: upstreamStats(),
+        catalog: catalogInfo(),
+        generatedAt: new Date().toISOString(),
+      });
+    }),
+  );
+
+  /* -------------------------- Catálogo ---------------------------- */
+
+  router.get(
+    '/catalog/facets',
+    auth.requireAnyPermission(ENTITY_PICKER_PERMISSIONS),
+    rateLimit('catalog-facets', 30, 60, 'consultas de facetas'),
+    ah(async (req, res) => {
+      const state = await ensureCatalog();
+      const segment = firstString(req.query.segmento);
+      if (segment === 'comercial') {
+        const items = state.items.filter((item) => isExplorerEntityType(item.tipo));
+        const tipoCounts = new Map<string, number>();
+        const estadoCounts = new Map<string, number>();
+        for (const item of items) {
+          const tipo = item.tipo || 'Sin clasificar';
+          const estado = item.estado || 'Sin estado';
+          tipoCounts.set(tipo, (tipoCounts.get(tipo) ?? 0) + 1);
+          estadoCounts.set(estado, (estadoCounts.get(estado) ?? 0) + 1);
+        }
+        res.json({
+          total: items.length,
+          fetchedAt: state.fetchedAt,
+          staleWarning: catalogInfo().staleWarning,
+          tipos: [...tipoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
+          estados: [...estadoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
+        });
+        return;
+      }
+      res.json({
+        total: state.items.length,
+        fetchedAt: state.fetchedAt,
+        staleWarning: catalogInfo().staleWarning,
+        ...state.facets,
+      });
+    }),
+  );
+
+  router.get(
+    '/catalog/entities',
+    auth.requireAnyPermission(ENTITY_PICKER_PERMISSIONS),
+    rateLimit('catalog-search', 45, 60, 'búsquedas de catálogo'),
+    ah(async (req, res) => {
+      const rawSort = firstString(req.query.sort) || 'name';
+      const sort = (['name', 'name_desc', 'cod', 'relevance'].includes(rawSort) ? rawSort : 'name') as
+        | 'name'
+        | 'name_desc'
+        | 'cod'
+        | 'relevance';
+      const result = await searchCatalog({
+        q: firstString(req.query.q),
+        tipo: firstString(req.query.tipo),
+        estado: firstString(req.query.estado),
+        segmento: firstString(req.query.segmento) === 'comercial' ? 'comercial' : undefined,
+        page: intParam(req.query.page, 1, 1, 100000),
+        pageSize: intParam(req.query.pageSize, 25, 1, 100),
+        sort,
+        rank: firstString(req.query.rank) === 'relevance' || sort === 'relevance',
+      });
+      // Salvaguarda anti-scraping: cuota diaria de filas de catálogo según plan
+      commerce.consumeCatalogRows(
+        req.user!.id,
+        req.user!.roleId,
+        result.items.length,
+        req.user!.roleId === 'superadmin',
+        req.user!.tenantId,
+      );
+      // Estado activo/inactivo por recepción de envíos (regla de 45 días)
+      const items = await attachEntityActivity(result.items as unknown as Array<CatalogEntity & { cod_entidad?: string }>);
+      res.json({ ...result, items });
+    }),
+  );
+
+  router.get(
+    '/catalog/lookup',
+    rateLimit('catalog-lookup', 90, 60, 'consultas de entidades'),
+    ah(async (req, res) => {
+      const codes = codesFromQuery(req.query.codes).slice(0, 500);
+      const items = await lookupCodes(codes);
+      res.json({ items });
+    }),
+  );
+
+  /* --------------------- Inteligencia por entidad ------------------ */
+
+  router.get(
+    '/entities/compare',
+    auth.requirePermission('compare.view'),
+    ah(async (req, res) => {
+      const codes = [...new Set(codesFromQuery(req.query.codes))].slice(0, 6);
+      const meses = intParam(req.query.meses, 12, 1, 24);
+      if (!codes.length) {
+        res.json({ meses, items: [] });
+        return;
+      }
+      const items = await Promise.all(codes.map((cod) => buildIntel(cod, meses)));
+      res.json({ meses, items });
+    }),
+  );
+
+  router.get(
+    '/entities/:cod/intel',
+    auth.requirePermission('companies.view'),
+    ah(async (req, res) => {
+      const meses = intParam(req.query.meses, 12, 1, 24);
+      const intel = await buildIntel(String(req.params.cod), meses);
+      res.json(intel);
+    }),
+  );
+
+  /* --------------------------- Envíos ----------------------------- */
+
+  router.get(
+    '/envios',
+    auth.requirePermission('shipments.view'),
+    rateLimit('shipments', 60, 60, 'consultas de envíos'),
+    ah(async (req, res) => {
+      const desde = firstString(req.query.desde);
+      const hasta = firstString(req.query.hasta);
+      const estatus = firstString(req.query.estatus);
+      const limite = intParam(req.query.limite, 50, 1, 200);
+      const offset = intParam(req.query.offset, 0, 0, 5_000_000);
+
+      const hastaFull = hasta && /^\d{4}-\d{2}-\d{2}$/.test(hasta) ? `${hasta} 23:59:59` : hasta;
+      const upstreamQuery: Query = { limite, offset };
+      if (desde) upstreamQuery.desde = desde;
+      if (hastaFull) upstreamQuery.hasta = hastaFull;
+      if (estatus) upstreamQuery.estatus = estatus;
+
+      const rows = await cachedGet<Array<Record<string, unknown>>>('export/guias', upstreamQuery, TTL.guides);
+      await ensureCatalog().catch(() => null);
+      const enriched = (rows ?? []).map((row) => {
+        const origen = String(row.cod_sicm_origen ?? '');
+        const destino = String(row.cod_sicm_destino ?? '');
+        const origenEntity = lookupCodesSync([origen])[0];
+        const destinoEntity = lookupCodesSync([destino])[0];
+        return {
+          ...row,
+          origen_nombre: origenEntity?.razon_social ?? lookupName(origen) ?? null,
+          destino_nombre: destinoEntity?.razon_social ?? lookupName(destino) ?? null,
+          origen_tipo: origenEntity?.tipo ?? null,
+          destino_tipo: destinoEntity?.tipo ?? null,
+        };
+      });
+      // El Explorador solo muestra flujos entre actores comerciales autorizados.
+      const items = enriched.filter(
+        (row) => isExplorerEntityType(row.origen_tipo ?? null) && isExplorerEntityType(row.destino_tipo ?? null),
+      );
+      res.json({
+        items,
+        count: items.length,
+        filtered_out: enriched.length - items.length,
+        limite,
+        offset,
+        hasMore: (rows ?? []).length === limite,
+      });
+    }),
+  );
+
+  router.get(
+    '/envios/:nro',
+    auth.requirePermission('shipments.view'),
+    rateLimit('shipments', 60, 60, 'consultas de envíos'),
+    ah(async (req, res) => {
+      const raw = String(req.params.nro);
+      if (!/^\d+$/.test(raw)) throw new ApiError(422, 'El número de guía debe ser numérico');
+      const data = await cachedGet('analytics/guides/' + raw, {}, TTL.analytics);
+      res.json(data);
+    }),
+  );
+
+  /* ------------------- Proxy GET analítico con caché --------------- */
+
+  router.get(
+    '/market/*',
+    ah(async (req, res) => {
+      const path = String((req.params as Record<string, string>)[0] ?? '').replace(/\/+$/, '');
+      if (!path || path.includes('..') || !PROXY_WHITELIST.some((pattern) => pattern.test(path))) {
+        throw new ApiError(404, 'Ruta analítica no permitida');
+      }
+      if (!auth.hasAnyPermission(req.user, marketPermissionsForPath(path))) {
+        throw new ApiError(403, 'No tienes permiso para consultar esta información.');
+      }
+      const query = toUpstreamQuery(req.query);
+      const data = await cachedGet(path, query, proxyTtl(path));
+      res.json(data);
+    }),
+  );
+
+  /* --------------------------- Workspace -------------------------- */
+
+  const canManageCrm = auth.requirePermission('crm.manage');
+  const canManageAlerts = auth.requirePermission('alerts.manage');
+
+  router.get('/workspace', (req, res) => {
+    res.json(filteredWorkspace(req));
+  });
+
+  router.post('/lists', canManageCrm, (req, res) => {
+    const next = workspace.createList(req.body ?? {});
+    res.status(201).json({ ...next, ...filteredWorkspace(req) });
+  });
+  router.patch('/lists/:id', canManageCrm, (req, res) => {
+    workspace.updateList(String(req.params.id), req.body ?? {});
+    res.json(filteredWorkspace(req));
+  });
+  router.delete('/lists/:id', canManageCrm, (req, res) => {
+    workspace.deleteList(String(req.params.id));
+    res.json(filteredWorkspace(req));
+  });
+  router.post('/lists/:id/items', canManageCrm, (req, res) => {
+    workspace.addListItems(String(req.params.id), req.body?.codes);
+    res.status(201).json(filteredWorkspace(req));
+  });
+  router.patch('/lists/:id/items/:cod', canManageCrm, (req, res) => {
+    workspace.updateListItem(String(req.params.id), String(req.params.cod), req.body ?? {});
+    res.json(filteredWorkspace(req));
+  });
+  router.delete('/lists/:id/items/:cod', canManageCrm, (req, res) => {
+    workspace.removeListItem(String(req.params.id), String(req.params.cod));
+    res.json(filteredWorkspace(req));
+  });
+
+  router.post('/watchlist', canManageAlerts, (req, res) => {
+    workspace.addWatch(req.body?.codes);
+    res.status(201).json(filteredWorkspace(req));
+  });
+  router.delete('/watchlist/:cod', canManageAlerts, (req, res) => {
+    workspace.removeWatch(String(req.params.cod));
+    res.json(filteredWorkspace(req));
+  });
+
+  router.post('/rules', canManageAlerts, (req, res) => {
+    workspace.createRule(req.body ?? {});
+    res.status(201).json(filteredWorkspace(req));
+  });
+  router.patch('/rules/:id', canManageAlerts, (req, res) => {
+    workspace.updateRule(String(req.params.id), req.body ?? {});
+    res.json(filteredWorkspace(req));
+  });
+  router.delete('/rules/:id', canManageAlerts, (req, res) => {
+    workspace.deleteRule(String(req.params.id));
+    res.json(filteredWorkspace(req));
+  });
+
+  router.get(
+    '/alerts/evaluate',
+    auth.requireAnyPermission(['alerts.view', 'alerts.manage']),
+    ah(async (_req, res) => {
+      res.json(await evaluateAlerts());
+    }),
+  );
+
+  /* -------------------------- Administración ---------------------- */
+
+  const canViewUsers = auth.requireAnyPermission(['admin.users.view', 'admin.users.manage']);
+  const canManageUsers = auth.requirePermission('admin.users.manage');
+  const canViewRoles = auth.requireAnyPermission(['admin.users.view', 'admin.users.manage', 'admin.roles.manage']);
+  const canManageRoles = auth.requirePermission('admin.roles.manage');
+  const canViewAudit = auth.requirePermission('admin.audit.view');
+
+  router.get('/admin/users', canViewUsers, (req, res) => {
+    const tenantId = selectedTenantId(req);
+    res.json({ users: auth.listUsers(tenantId), tenantId });
+  });
+  function activeSellerCount(tenantId: string, excludeId?: string): number {
+    return auth
+      .listUsers(tenantId)
+      .filter((user) => user.id !== excludeId && user.roleId === 'vendedor' && user.active).length;
+  }
+
+  router.post('/admin/users', canManageUsers, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const body: Record<string, unknown> = { ...((req.body ?? {}) as Record<string, unknown>), tenantId };
+    if (String(body.roleId ?? '') === 'vendedor' && body.active !== false) {
+      commerce.assertVendedorSeat(activeSellerCount(tenantId) + 1, tenantId);
+    }
+    const user = auth.createUser(body, req.user!);
+    res.status(201).json({ user });
+  });
+  router.patch('/admin/users/:id', canManageUsers, (req, res) => {
+    const targetId = String(req.params.id);
+    const target = auth.listUsers().find((user) => user.id === targetId);
+    if (target && req.user!.roleId !== 'superadmin' && target.tenantId !== req.user!.tenantId) {
+      throw new workspace.HttpError(403, 'No puedes administrar usuarios de otra organización.');
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (
+      target &&
+      body.tenantId !== undefined &&
+      String(body.tenantId).trim() &&
+      String(body.tenantId).trim() !== target.tenantId
+    ) {
+      if (req.user!.roleId !== 'superadmin') {
+        throw new workspace.HttpError(403, 'No puedes mover usuarios a otra organización.');
+      }
+      throw new workspace.HttpError(422, 'No se puede cambiar la organización de un usuario existente.');
+    }
+    if (target) {
+      const targetTenantId = target.tenantId;
+      const nextRole = body.roleId !== undefined ? String(body.roleId) : target.roleId;
+      const nextActive = body.active !== undefined ? Boolean(body.active) : target.active;
+      const wasActiveSeller = target.roleId === 'vendedor' && target.active;
+      const willBeActiveSeller = nextRole === 'vendedor' && nextActive;
+      if (willBeActiveSeller && !wasActiveSeller) {
+        commerce.assertVendedorSeat(activeSellerCount(targetTenantId, targetId) + 1, targetTenantId);
+      }
+    }
+    const user = auth.updateUser(targetId, body, req.user!);
+    res.json({ user });
+  });
+  router.delete('/admin/users/:id', canManageUsers, (req, res) => {
+    const target = auth.listUsers().find((user) => user.id === String(req.params.id));
+    if (target && req.user!.roleId !== 'superadmin' && target.tenantId !== req.user!.tenantId) {
+      throw new workspace.HttpError(403, 'No puedes administrar usuarios de otra organización.');
+    }
+    auth.deleteUser(String(req.params.id), req.user!);
+    res.json({ ok: true });
+  });
+
+  /* --------------------- Organizaciones (tenants) ----------------- */
+
+  router.get('/admin/tenants', canViewUsers, (req, res) => {
+    const canSeeAll = req.user!.roleId === 'superadmin';
+    res.json({ tenants: visibleTenants(req), canCreate: canSeeAll });
+  });
+
+  router.post('/admin/tenants', (req, res, next) => {
+    if (req.user!.roleId !== 'superadmin') {
+      next(new workspace.HttpError(403, 'Solo un superadministrador puede crear organizaciones.'));
+      return;
+    }
+    const tenant = tenants.createTenant((req.body ?? {}) as Record<string, unknown>);
+    auth.recordAudit(req.user!, 'tenant.create', `Organización creada: ${tenant.name} (${tenant.slug})`);
+    res.status(201).json({ tenant });
+  });
+
+  router.get('/admin/roles', canViewRoles, (_req, res) => {
+    res.json(auth.listRoles());
+  });
+  router.patch('/admin/roles/:id', canManageRoles, (req, res) => {
+    const roles = auth.updateRole(String(req.params.id), req.body?.permissions, req.user!);
+    res.json({ roles });
+  });
+  router.get('/admin/audit', canViewAudit, (_req, res) => {
+    res.json({ items: auth.listAudit() });
+  });
+
+  /* --------------------- Créditos y datos premium ------------------ */
+
+  router.get('/credits/me', (req, res) => {
+    res.json(commerce.getWalletSummary(req.user!.id, req.user!.roleId, req.user!.tenantId));
+  });
+
+  router.post(
+    '/credits/reveal',
+    rateLimit('reveal', 8, 60, 'revelaciones de datos'),
+    ah(async (req, res) => {
+      if (!req.user!.permissions.includes('contacts.view')) {
+        throw new workspace.HttpError(403, 'No tienes permiso para revelar datos de contacto.');
+      }
+      const cod = String(req.body?.cod_entidad ?? '').trim();
+      if (!cod) throw new workspace.HttpError(422, 'Indica la entidad cuyos datos quieres revelar.');
+      const fieldRaw = String(req.body?.field ?? 'pack');
+      if (!['pack', 'email', 'telefonos', 'direccion', 'contacto'].includes(fieldRaw)) {
+        throw new workspace.HttpError(422, 'Campo de datos premium inválido.');
+      }
+      const [entity] = await lookupCodes([cod]);
+      if (!entity) throw new workspace.HttpError(404, 'Entidad no encontrada en el catálogo.');
+      const result = commerce.revealContactFields({
+        userId: req.user!.id,
+        roleId: req.user!.roleId,
+        userName: req.user!.name,
+        tenantId: req.user!.tenantId,
+        codEntidad: cod,
+        request: fieldRaw as commerce.RevealRequest,
+        entityType: entity.tipo,
+        contact: {
+          email: entity.email,
+          telefonos: entity.telefonos,
+          direccion: entity.direccion,
+          contacto: entity.contacto,
+        },
+      });
+      if (result.charged > 0) {
+        auth.recordAudit(
+          req.user!,
+          'credits.reveal',
+          `Entidad #${cod} · ${result.newly_unlocked.length} campo(s) revelado(s) por ${result.charged} crédito(s)`,
+        );
+      }
+      res.json(result);
+    }),
+  );
+
+  router.post(
+    '/security/export',
+    rateLimit('export', 20, 3600, 'exportaciones por hora'),
+    ah(async (req, res) => {
+      const scope = String(req.body?.scope ?? '');
+      const scopePermissions: Record<string, string[]> = {
+        directory: ['directory.export'],
+        screener: ['screener.export'],
+        crm: ['crm.export'],
+        shipments: ['shipments.export'],
+      };
+      const required = scopePermissions[scope];
+      if (!required) throw new workspace.HttpError(422, 'Ámbito de exportación inválido.');
+      if (!auth.hasAnyPermission(req.user, required)) {
+        throw new workspace.HttpError(403, 'No tienes permiso para exportar este módulo.');
+      }
+      const rows = Number(req.body?.rows ?? 0);
+      const result = commerce.consumeExportRows({
+        userId: req.user!.id,
+        roleId: req.user!.roleId,
+        userName: req.user!.name,
+        tenantId: req.user!.tenantId,
+        scope,
+        rows,
+      });
+      auth.recordAudit(req.user!, 'export.guard', `${scope} · ${rows} fila(s) · trace ${result.traceId}`);
+      res.json(result);
+    }),
+  );
+
+  /* -------------------------- CRM de ventas ----------------------- */
+
+  const canCrmView = auth.requireAnyPermission(['crm.view', 'crm.manage']);
+  const canCrmManage = auth.requirePermission('crm.manage');
+
+  function crmActor(req: Request): crm.CrmActor {
+    return {
+      id: req.user!.id,
+      name: req.user!.name,
+      canViewAll: req.user!.permissions.includes('crm.view_all'),
+    };
+  }
+
+  function crmOwners(tenantId: string): crm.OwnerOption[] {
+    return auth
+      .listUsers(tenantId)
+      .filter((user) => user.active)
+      .map((user) => ({ id: user.id, name: user.name, roleName: user.roleName }));
+  }
+
+  function companySummary(cod: string) {
+    const entity = lookupCodesSync([cod])[0];
+    return {
+      cod_entidad: cod,
+      razon_social: entity?.razon_social ?? `Entidad #${cod}`,
+      tipo: entity?.tipo ?? null,
+      estado: entity?.estado ?? null,
+      ciudad: entity?.ciudad ?? null,
+    };
+  }
+
+  function enrichDeal(deal: crm.Deal) {
+    return { ...deal, empresa: companySummary(deal.cod_entidad) };
+  }
+
+  function enrichActivity(activity: crm.Activity) {
+    return { ...activity, empresa: companySummary(activity.cod_entidad) };
+  }
+
+  router.get(
+    '/crm/data',
+    canCrmView,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const data = crm.getCrmData(crmActor(req), crmOwners(req.user!.tenantId));
+      res.json({
+        ...data,
+        deals: data.deals.map((deal) => enrichDeal(deal)),
+        activities: data.activities.map((activity) => enrichActivity(activity)),
+      });
+    }),
+  );
+
+  router.get('/crm/summary', canCrmView, (req, res) => {
+    const summary = crm.getCrmSummary(crmActor(req));
+    res.json({
+      ...summary,
+      next: summary.next
+        ? { ...summary.next, empresa_nombre: companySummary(summary.next.cod_entidad).razon_social }
+        : null,
+    });
+  });
+
+  router.post(
+    '/crm/deals',
+    canCrmManage,
+    ah(async (req, res) => {
+      const cod = String(req.body?.cod_entidad ?? '').trim();
+      if (!cod) throw new workspace.HttpError(422, 'Selecciona una empresa.');
+      const [entity] = await lookupCodes([cod]);
+      if (!entity) throw new workspace.HttpError(422, 'La empresa no existe en el catálogo.');
+      const deal = crm.createDeal(req.body ?? {}, crmActor(req), crmOwners(req.user!.tenantId), entity.razon_social);
+      auth.recordAudit(req.user!, 'crm.deal_create', `Oportunidad «${deal.title}» para #${cod}`);
+      res.status(201).json({ deal: enrichDeal(deal) });
+    }),
+  );
+
+  router.patch(
+    '/crm/deals/:id',
+    canCrmManage,
+    ah(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const deal = crm.updateDeal(String(req.params.id), body, crmActor(req), crmOwners(req.user!.tenantId));
+      if (body.stage !== undefined) {
+        auth.recordAudit(req.user!, 'crm.deal_stage', `«${deal.title}» → ${deal.stage}`);
+      }
+      res.json({ deal: enrichDeal(deal) });
+    }),
+  );
+
+  router.delete('/crm/deals/:id', canCrmManage, (req, res) => {
+    crm.deleteDeal(String(req.params.id), crmActor(req));
+    auth.recordAudit(req.user!, 'crm.deal_delete', `Oportunidad ${String(req.params.id)} eliminada`);
+    res.json({ ok: true });
+  });
+
+  router.post(
+    '/crm/activities',
+    canCrmManage,
+    ah(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (body.cod_entidad) {
+        const [entity] = await lookupCodes([String(body.cod_entidad)]);
+        if (!entity) throw new workspace.HttpError(422, 'La empresa no existe en el catálogo.');
+      }
+      const activity = crm.createActivity(body, crmActor(req), crmOwners(req.user!.tenantId));
+      await ensureCatalog().catch(() => null);
+      res.status(201).json({ activity: enrichActivity(activity) });
+    }),
+  );
+
+  router.patch(
+    '/crm/activities/:id',
+    canCrmManage,
+    ah(async (req, res) => {
+      const activity = crm.updateActivity(String(req.params.id), (req.body ?? {}) as Record<string, unknown>, crmActor(req), crmOwners(req.user!.tenantId));
+      res.json({ activity: enrichActivity(activity) });
+    }),
+  );
+
+  router.delete('/crm/activities/:id', canCrmManage, (req, res) => {
+    crm.deleteActivity(String(req.params.id), crmActor(req));
+    res.json({ ok: true });
+  });
+
+  /* ------------------ Administración de créditos ------------------ */
+
+  const canViewBilling = auth.requirePermission('admin.billing.view');
+  const canManageBilling = auth.requirePermission('admin.billing.manage');
+
+  function adminBillingUsers(tenantId: string) {
+    return auth.listUsers(tenantId).map((user) => ({
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      roleId: user.roleId,
+      roleName: user.roleName,
+      active: user.active,
+    }));
+  }
+
+  function applyCompanyCreditPatch(req: Request, tenantId: string): void {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.planId !== undefined) {
+      const planId = String(body.planId);
+      commerce.setWalletPlan('company', undefined, planId, req.user!.name, req.user!.id, tenantId);
+      const plan = commerce.getPlan(planId);
+      auth.recordAudit(
+        req.user!,
+        'credits.plan',
+        `Plan de la droguería cambiado a ${plan?.name ?? planId} (${plan?.monthlyCredits ?? '—'} créditos/mes compartidos)`,
+      );
+    }
+    if (body.bonusDelta !== undefined) {
+      const delta = Number(body.bonusDelta);
+      commerce.grantBonusCredits(req.user!.id, req.user!.roleId, delta, req.user!.name, tenantId);
+      auth.recordAudit(
+        req.user!,
+        'credits.grant',
+        `Bolsa de la droguería: ${delta > 0 ? '+' : ''}${delta} crédito(s)`,
+      );
+    }
+    if (body.resetCycle) {
+      commerce.resetWalletUsage(req.user!.id, req.user!.roleId, req.user!.name, tenantId);
+      auth.recordAudit(req.user!, 'credits.reset', 'Ciclo y consumo de la bolsa de la droguería reiniciados');
+    }
+  }
+
+  router.get('/admin/credits', canViewBilling, (req, res) => {
+    const tenantId = selectedTenantId(req);
+    res.json({ ...commerce.getAdminCredits(adminBillingUsers(tenantId), tenantId), tenantId });
+  });
+
+  // Operaciones sobre el plan y la bolsa compartida de la droguería.
+  router.patch('/admin/credits/company', canManageBilling, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    applyCompanyCreditPatch(req, tenantId);
+    res.json({ ...commerce.getAdminCredits(adminBillingUsers(tenantId), tenantId), tenantId });
+  });
+
+  // Compatibilidad con el modelo anterior: cualquier ajuste impacta la bolsa
+  // compartida de la droguería, sin importar el usuario indicado en la ruta.
+  router.patch('/admin/credits/users/:id', canManageBilling, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const target = auth.listUsers(tenantId).find((user) => user.id === String(req.params.id));
+    if (!target) throw new workspace.HttpError(404, 'Usuario no encontrado.');
+    applyCompanyCreditPatch(req, tenantId);
+    res.json({ ...commerce.getAdminCredits(adminBillingUsers(tenantId), tenantId), tenantId });
+  });
+
+  router.patch('/admin/credits/costs', canManageBilling, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const costs = commerce.updateCosts((req.body ?? {}) as Record<string, unknown>, req.user!.name, tenantId);
+    auth.recordAudit(req.user!, 'credits.costs', `Tarifas de datos actualizadas`);
+    res.json({ costs });
+  });
+
+
+  /* ---------------------- Operación de campo ---------------------- */
+
+  const canFieldAccess = auth.requireAnyPermission(['field.view', 'field.manage', 'field.supervise']);
+  const canFieldManage = auth.requirePermission('field.manage');
+  const canFieldSupervise = auth.requirePermission('field.supervise');
+
+  function fieldActor(req: Request): field.FieldActor & { tenantId: string } {
+    return {
+      id: req.user!.id,
+      name: req.user!.name,
+      tenantId: req.user!.tenantId,
+      canSupervise: req.user!.permissions.includes('field.supervise'),
+    };
+  }
+
+  function fieldSellers(tenantId?: string): Array<{ id: string; name: string; roleName: string }> {
+    return auth
+      .listUsers(tenantId)
+      .filter(
+        (user) =>
+          user.active &&
+          (user.permissions.includes('field.manage') || user.permissions.includes('field.supervise')),
+      )
+      .map((user) => ({ id: user.id, name: user.name, roleName: user.roleName }));
+  }
+
+  function fieldOwnerOptions(tenantId?: string) {
+    return fieldSellers(tenantId).map((user) => ({ id: user.id, name: user.name, roleName: user.roleName }));
+  }
+
+  function fieldDayKey(iso: string): string {
+    const date = new Date(iso);
+    if (!Number.isFinite(date.getTime())) return '';
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Caracas',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  }
+
+  function parseFieldDay(value: unknown, fallback: string): string {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw) return fallback;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || !Number.isFinite(Date.parse(`${raw}T00:00:00Z`))) {
+      throw new workspace.HttpError(422, 'Fecha inválida (formato AAAA-MM-DD).');
+    }
+    return raw;
+  }
+
+  function shiftFieldDay(day: string, delta: number): string {
+    return new Date(Date.parse(`${day}T00:00:00Z`) + delta * 86_400_000).toISOString().slice(0, 10);
+  }
+
+  function resolveFieldOwner(rawOwnerId: unknown, actor: field.FieldActor & { tenantId?: string }): { id: string; name: string } {
+    const raw = String(rawOwnerId ?? '').trim();
+    if (!raw || raw === actor.id) return { id: actor.id, name: actor.name };
+    if (!actor.canSupervise) {
+      throw new workspace.HttpError(403, 'Solo un supervisor puede operar sobre la cartera de otro vendedor.');
+    }
+    const found = fieldSellers(actor.tenantId).find((user) => user.id === raw);
+    if (!found) throw new workspace.HttpError(422, 'El vendedor seleccionado no existe o no está activo.');
+    return { id: found.id, name: found.name };
+  }
+
+  function roundMoney(value: number): number {
+    return Math.round(value * 100) / 100;
+  }
+
+  function normalizeFieldText(value: string): string {
+    return value
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+  }
+
+  async function buildFieldPortfolio(ownerId: string, ownerName: string) {
+    const deals = crm.getCrmData({ id: ownerId, name: ownerName, canViewAll: false }, []).deals;
+    const routes = field.listRoutesForOwner(ownerId);
+    const visits = field.listVisitsForOwner(ownerId);
+    const payments = field.listPaymentsForOwner(ownerId);
+    const ws = workspace.getWorkspace();
+    const codes = new Set<string>();
+    for (const deal of deals) codes.add(deal.cod_entidad);
+    for (const route of routes) {
+      for (const stop of route.stops) if (stop.cod_entidad) codes.add(stop.cod_entidad);
+    }
+    for (const visit of visits) if (visit.cod_entidad) codes.add(visit.cod_entidad);
+    for (const list of ws.lists) {
+      for (const item of list.items) if (item.cod_sicm) codes.add(item.cod_sicm);
+    }
+    const entities = await lookupCodes([...codes]);
+    const geos = field.getGeoMap();
+
+    const visitsByCode = new Map<string, field.FieldVisit[]>();
+    for (const visit of visits) {
+      if (!visit.cod_entidad) continue;
+      const list = visitsByCode.get(visit.cod_entidad) ?? [];
+      list.push(visit);
+      visitsByCode.set(visit.cod_entidad, list);
+    }
+    const paymentsByCode = new Map<string, field.FieldPayment[]>();
+    for (const payment of payments) {
+      if (!payment.cod_entidad) continue;
+      const list = paymentsByCode.get(payment.cod_entidad) ?? [];
+      list.push(payment);
+      paymentsByCode.set(payment.cod_entidad, list);
+    }
+    const stopAddressByCode = new Map<string, string>();
+    for (const route of routes.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
+      for (const stop of route.stops) {
+        if (stop.cod_entidad && stop.address && !stopAddressByCode.has(stop.cod_entidad)) {
+          stopAddressByCode.set(stop.cod_entidad, stop.address);
+        }
+      }
+    }
+
+    const clients = entities.map((entity) => {
+      const cod = entity.cod_sicm;
+      const clientVisits = visitsByCode.get(cod) ?? [];
+      const last = clientVisits[0] ?? null;
+      const clientPayments = paymentsByCode.get(cod) ?? [];
+      const lastPayment = clientPayments[0] ?? null;
+      const clientDeals = deals.filter((deal) => deal.cod_entidad === cod);
+      const openDeals = clientDeals.filter((deal) => deal.stage !== 'ganado' && deal.stage !== 'perdido');
+      const pipelineUsd = roundMoney(
+        openDeals
+          .filter((deal) => (deal.currency || 'USD').toUpperCase() !== 'VES')
+          .reduce((sum, deal) => sum + (Number.isFinite(deal.amount) ? deal.amount : 0), 0),
+      );
+      const pipelineVes = roundMoney(
+        openDeals
+          .filter((deal) => (deal.currency || '').toUpperCase() === 'VES')
+          .reduce((sum, deal) => sum + (Number.isFinite(deal.amount) ? deal.amount : 0), 0),
+      );
+      const geo = geos[`entity:${cod}`] ?? null;
+      const credit = field.getCreditStatus(cod);
+      return {
+        cod_entidad: cod,
+        razon_social: entity.razon_social,
+        rif: entity.rif,
+        tipo: entity.tipo,
+        estado: entity.estado,
+        ciudad: entity.ciudad,
+        zone: [entity.estado, entity.ciudad].filter(Boolean).join(' / '),
+        address: stopAddressByCode.get(cod) || entity.direccion || '',
+        direccion: entity.direccion,
+        email: entity.email,
+        telefonos: entity.telefonos,
+        contacto: entity.contacto,
+        geo,
+        lastVisitAt: last?.checkin.at ?? null,
+        lastOutcome: last?.outcome ?? null,
+        lastReasonLabel: last?.reasonLabel ?? null,
+        lastNotes: last?.notes ?? '',
+        nextStep: last?.nextStep ?? '',
+        visitCount: clientVisits.length,
+        geofenceAlerts: clientVisits.filter((visit) => visit.geofenceAlert).length,
+        lastPaymentAt: lastPayment?.collectedAt ?? null,
+        lastPaymentUsd: lastPayment?.totalUsd ?? 0,
+        openDeals: openDeals.length,
+        pipelineUsd,
+        pipelineVes,
+        credit,
+        ownerId,
+        ownerName,
+      };
+    });
+
+    clients.sort((a, b) => a.razon_social.localeCompare(b.razon_social, 'es'));
+    return { clients, deals, routes, visits, payments };
+  }
+
+  interface CoverageRow {
+    cod_entidad: string;
+    razon_social: string;
+    rif: string | null;
+    tipo: string | null;
+    estado: string;
+    ciudad: string;
+    zone: string;
+    geo: { lat: number; lng: number; source: string; updatedAt: string } | null;
+    ownerId: string;
+    ownerName: string;
+    lastVisitAt: string | null;
+    lastOutcome: string | null;
+    lastReasonLabel: string | null;
+    daysSinceVisit: number | null;
+    visitCount: number;
+    geofenceAlerts: number;
+    credit: field.CreditStatus;
+    lastPaymentAt: string | null;
+  }
+
+  async function buildCoverageRows(): Promise<CoverageRow[]> {
+    const allDeals = crm.getCrmData({ id: 'system', name: 'Supervisión', canViewAll: true }, []).deals;
+    const allRoutes = field.listAllRoutes();
+    const allVisits = field.listAllVisits();
+    const allPayments = field.listAllPayments();
+    const ws = workspace.getWorkspace();
+    const codes = new Set<string>();
+    for (const deal of allDeals) codes.add(deal.cod_entidad);
+    for (const route of allRoutes) {
+      for (const stop of route.stops) if (stop.cod_entidad) codes.add(stop.cod_entidad);
+    }
+    for (const visit of allVisits) if (visit.cod_entidad) codes.add(visit.cod_entidad);
+    for (const list of ws.lists) {
+      for (const item of list.items) if (item.cod_sicm) codes.add(item.cod_sicm);
+    }
+    const entities = await lookupCodes([...codes]);
+    const geos = field.getGeoMap();
+
+    const ownerByCode = new Map<string, { id: string; name: string }>();
+    const lastVisitByCode = new Map<string, field.FieldVisit>();
+    const visitsCountByCode = new Map<string, number>();
+    const alertsByCode = new Map<string, number>();
+    for (const visit of allVisits) {
+      if (!visit.cod_entidad) continue;
+      visitsCountByCode.set(visit.cod_entidad, (visitsCountByCode.get(visit.cod_entidad) ?? 0) + 1);
+      if (visit.geofenceAlert) alertsByCode.set(visit.cod_entidad, (alertsByCode.get(visit.cod_entidad) ?? 0) + 1);
+      if (!lastVisitByCode.has(visit.cod_entidad)) lastVisitByCode.set(visit.cod_entidad, visit);
+      if (!ownerByCode.has(visit.cod_entidad)) {
+        ownerByCode.set(visit.cod_entidad, { id: visit.sellerId, name: visit.sellerName });
+      }
+    }
+    const dealsByCode = new Map<string, crm.Deal[]>();
+    for (const deal of allDeals.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
+      const list = dealsByCode.get(deal.cod_entidad) ?? [];
+      list.push(deal);
+      dealsByCode.set(deal.cod_entidad, list);
+      if (!ownerByCode.has(deal.cod_entidad)) {
+        ownerByCode.set(deal.cod_entidad, { id: deal.ownerId, name: deal.ownerName });
+      }
+    }
+    for (const route of allRoutes.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))) {
+      for (const stop of route.stops) {
+        if (stop.cod_entidad && !ownerByCode.has(stop.cod_entidad)) {
+          ownerByCode.set(stop.cod_entidad, { id: route.ownerId, name: route.ownerName });
+        }
+      }
+    }
+    const lastPaymentByCode = new Map<string, field.FieldPayment>();
+    for (const payment of allPayments) {
+      if (payment.cod_entidad && !lastPaymentByCode.has(payment.cod_entidad)) {
+        lastPaymentByCode.set(payment.cod_entidad, payment);
+      }
+    }
+
+    const now = Date.now();
+    return entities.map((entity) => {
+      const cod = entity.cod_sicm;
+      const lastVisit = lastVisitByCode.get(cod) ?? null;
+      const owner = ownerByCode.get(cod) ?? { id: '', name: 'Sin asignar' };
+      const daysSinceVisit = lastVisit
+        ? Math.max(0, Math.floor((now - Date.parse(lastVisit.checkin.at)) / 86_400_000))
+        : null;
+      return {
+        cod_entidad: cod,
+        razon_social: entity.razon_social,
+        rif: entity.rif,
+        tipo: entity.tipo,
+        estado: entity.estado,
+        ciudad: entity.ciudad,
+        zone: [entity.estado, entity.ciudad].filter(Boolean).join(' / '),
+        geo: geos[`entity:${cod}`] ?? null,
+        ownerId: owner.id,
+        ownerName: owner.name,
+        lastVisitAt: lastVisit?.checkin.at ?? null,
+        lastOutcome: lastVisit?.outcome ?? null,
+        lastReasonLabel: lastVisit?.reasonLabel ?? null,
+        daysSinceVisit,
+        visitCount: visitsCountByCode.get(cod) ?? 0,
+        geofenceAlerts: alertsByCode.get(cod) ?? 0,
+        credit: field.getCreditStatus(cod),
+        lastPaymentAt: lastPaymentByCode.get(cod)?.collectedAt ?? null,
+      };
+    });
+  }
+
+  function avgOrNull(values: number[]): number | null {
+    if (!values.length) return null;
+    return Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
+  }
+
+  router.get(
+    '/field/bootstrap',
+    canFieldAccess,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const actor = fieldActor(req);
+      const requestedOwner = String(req.query.ownerId ?? '').trim();
+      const owner = resolveFieldOwner(requestedOwner, actor);
+      const portfolio = await buildFieldPortfolio(owner.id, owner.name);
+      const settings = field.getFieldSettings();
+      res.json({
+        owner,
+        today: field.caracasToday(),
+        generatedAt: new Date().toISOString(),
+        canSupervise: actor.canSupervise,
+        settings,
+        outcomeReasons: field.OUTCOME_REASONS,
+        paymentMethods: field.PAYMENT_METHODS,
+        clients: portfolio.clients,
+        routes: portfolio.routes,
+        prospects: field.listProspectsForOwner(owner.id),
+        visits: portfolio.visits.slice(0, 250),
+        payments: portfolio.payments.slice(0, 300),
+        inventory: field.getInventory(),
+        creditAccounts: field
+          .listCreditStatuses()
+          .filter(
+            (credit) =>
+              credit.updatedAt !== null &&
+              (actor.canSupervise || portfolio.clients.some((client) => client.cod_entidad === credit.cod_entidad)),
+          )
+          .map((credit) => ({
+            ...credit,
+            razon_social:
+              portfolio.clients.find((client) => client.cod_entidad === credit.cod_entidad)?.razon_social ??
+              lookupCodesSync([credit.cod_entidad])[0]?.razon_social ??
+              `Entidad #${credit.cod_entidad}`,
+          })),
+        sellers: actor.canSupervise
+          ? fieldSellers(req.user!.tenantId).map((user) => ({ id: user.id, name: user.name }))
+          : [{ id: req.user!.id, name: req.user!.name }],
+      });
+    }),
+  );
+
+  router.get(
+    '/field/supervision',
+    canFieldSupervise,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const today = field.caracasToday();
+      const to = parseFieldDay(req.query.to, today);
+      const from = parseFieldDay(req.query.from, shiftFieldDay(today, -29));
+      if (from > to) throw new workspace.HttpError(422, 'El rango de fechas es inválido.');
+      const ownerFilter = String(req.query.ownerId ?? '').trim();
+      if (ownerFilter && ownerFilter !== 'all') {
+        const validOwner = fieldSellers(req.user!.tenantId).some((user) => user.id === ownerFilter);
+        if (!validOwner) throw new workspace.HttpError(422, 'Vendedor no encontrado.');
+      }
+      const filterOwner = ownerFilter && ownerFilter !== 'all' ? ownerFilter : '';
+      const matchesOwner = (ownerId: string) => !filterOwner || ownerId === filterOwner;
+
+      const sellersMap = new Map<string, { id: string; name: string }>();
+      for (const seller of fieldSellers(req.user!.tenantId)) sellersMap.set(seller.id, { id: seller.id, name: seller.name });
+      const allRangeRoutes = field.listAllRoutes(from, to);
+      const allRangeVisits = field.listVisitsInRange(from, to);
+      const allRangePayments = field.listPaymentsInRange(from, to);
+      const allVisits = field.listAllVisits();
+      for (const route of allRangeRoutes) sellersMap.set(route.ownerId, { id: route.ownerId, name: route.ownerName });
+      for (const visit of allRangeVisits) sellersMap.set(visit.sellerId, { id: visit.sellerId, name: visit.sellerName });
+      for (const payment of allRangePayments) sellersMap.set(payment.sellerId, { id: payment.sellerId, name: payment.sellerName });
+      const sellers = [...sellersMap.values()].sort((a, b) => a.name.localeCompare(b.name, 'es'));
+
+      const [, coverageAll] = await Promise.all([
+        Promise.resolve(),
+        buildCoverageRows(),
+      ]);
+      const coverage = coverageAll.filter((row) => matchesOwner(row.ownerId));
+      const routes = allRangeRoutes.filter((route) => matchesOwner(route.ownerId));
+      const rangeVisits = allRangeVisits.filter((visit) => matchesOwner(visit.sellerId));
+      const rangePayments = allRangePayments.filter((payment) => matchesOwner(payment.sellerId));
+
+      interface SellerRow {
+        sellerId: string;
+        sellerName: string;
+        routes: number;
+        plannedStops: number;
+        visitedStops: number;
+        compliancePct: number | null;
+        visits: number;
+        effectiveVisits: number;
+        sinGestionVisits: number;
+        geofenceAlerts: number;
+        avgManagementSec: number | null;
+        avgTravelSec: number | null;
+        collectedUsd: number;
+        collectedVes: number;
+        collectedEquivalentUsd: number;
+        payments: number;
+        clientsAssigned: number;
+        clientsUnvisited21: number;
+        clientsVisited21: number;
+      }
+
+      const rowFor = (sellerId: string, sellerName: string): SellerRow => ({
+        sellerId,
+        sellerName,
+        routes: 0,
+        plannedStops: 0,
+        visitedStops: 0,
+        compliancePct: null,
+        visits: 0,
+        effectiveVisits: 0,
+        sinGestionVisits: 0,
+        geofenceAlerts: 0,
+        avgManagementSec: null,
+        avgTravelSec: null,
+        collectedUsd: 0,
+        collectedVes: 0,
+        collectedEquivalentUsd: 0,
+        payments: 0,
+        clientsAssigned: 0,
+        clientsUnvisited21: 0,
+        clientsVisited21: 0,
+      });
+
+      const rowsBySeller = new Map<string, SellerRow>();
+      for (const seller of sellers) rowsBySeller.set(seller.id, rowFor(seller.id, seller.name));
+
+      const visitedStopIds = new Set<string>();
+      for (const visit of allVisits) if (visit.stopId) visitedStopIds.add(visit.stopId);
+
+      const dailyMap = new Map<string, { date: string; sellerId: string; sellerName: string; planned: number; visited: number }>();
+      for (const route of routes) {
+        const row = rowsBySeller.get(route.ownerId) ?? rowFor(route.ownerId, route.ownerName);
+        rowsBySeller.set(route.ownerId, row);
+        const planned = route.stops.length;
+        const visited = route.stops.filter(
+          (stop) => stop.status === 'visitado' || stop.visitId || visitedStopIds.has(stop.id),
+        ).length;
+        row.routes += 1;
+        row.plannedStops += planned;
+        row.visitedStops += visited;
+        const key = `${route.date}|${route.ownerId}`;
+        const day = dailyMap.get(key) ?? {
+          date: route.date,
+          sellerId: route.ownerId,
+          sellerName: route.ownerName,
+          planned: 0,
+          visited: 0,
+        };
+        day.planned += planned;
+        day.visited += visited;
+        dailyMap.set(key, day);
+      }
+
+      const visitsBySeller = new Map<string, field.FieldVisit[]>();
+      for (const visit of rangeVisits) {
+        const list = visitsBySeller.get(visit.sellerId) ?? [];
+        list.push(visit);
+        visitsBySeller.set(visit.sellerId, list);
+        const row = rowsBySeller.get(visit.sellerId) ?? rowFor(visit.sellerId, visit.sellerName);
+        rowsBySeller.set(visit.sellerId, row);
+        row.visits += 1;
+        if (visit.outcome === 'efectiva') row.effectiveVisits += 1;
+        else row.sinGestionVisits += 1;
+        if (visit.geofenceAlert) row.geofenceAlerts += 1;
+      }
+      for (const [sellerId, visits] of visitsBySeller) {
+        const row = rowsBySeller.get(sellerId);
+        if (!row) continue;
+        const durations = visits
+          .map((visit) => visit.durationSec)
+          .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+        row.avgManagementSec = avgOrNull(durations);
+        const sorted = visits.slice().sort((a, b) => a.checkin.at.localeCompare(b.checkin.at));
+        const gaps: number[] = [];
+        for (let index = 1; index < sorted.length; index += 1) {
+          const previous = sorted[index - 1];
+          const current = sorted[index];
+          if (!previous.checkout) continue;
+          if (fieldDayKey(previous.checkout.at) !== fieldDayKey(current.checkin.at)) continue;
+          const gap = Math.round((Date.parse(current.checkin.at) - Date.parse(previous.checkout.at)) / 1000);
+          if (gap >= 0 && gap <= 6 * 3600) gaps.push(gap);
+        }
+        row.avgTravelSec = avgOrNull(gaps);
+      }
+
+      for (const payment of rangePayments) {
+        const row = rowsBySeller.get(payment.sellerId) ?? rowFor(payment.sellerId, payment.sellerName);
+        rowsBySeller.set(payment.sellerId, row);
+        row.collectedUsd = roundMoney(row.collectedUsd + payment.amountUsd);
+        row.collectedVes = roundMoney(row.collectedVes + payment.amountVes);
+        row.collectedEquivalentUsd = roundMoney(row.collectedEquivalentUsd + payment.totalUsd);
+        row.payments += 1;
+      }
+
+      for (const row of rowsBySeller.values()) {
+        row.compliancePct = row.plannedStops > 0 ? Math.round((row.visitedStops / row.plannedStops) * 1000) / 10 : null;
+        const assigned = coverage.filter((client) => client.ownerId === row.sellerId);
+        row.clientsAssigned = assigned.length;
+        row.clientsVisited21 = assigned.filter(
+          (client) => client.daysSinceVisit !== null && client.daysSinceVisit <= 21,
+        ).length;
+        row.clientsUnvisited21 = assigned.filter(
+          (client) => client.daysSinceVisit === null || client.daysSinceVisit > 21,
+        ).length;
+      }
+
+      const sellerRows = [...rowsBySeller.values()].sort((a, b) => {
+        const aPct = a.compliancePct ?? -1;
+        const bPct = b.compliancePct ?? -1;
+        return bPct - aPct || b.visits - a.visits || a.sellerName.localeCompare(b.sellerName, 'es');
+      });
+
+      const daily = [...dailyMap.values()]
+        .map((day) => ({
+          ...day,
+          pct: day.planned > 0 ? Math.round((day.visited / day.planned) * 1000) / 10 : 0,
+        }))
+        .sort((a, b) => b.date.localeCompare(a.date) || a.sellerName.localeCompare(b.sellerName, 'es'));
+
+      const unvisited = coverage
+        .filter((client) => client.daysSinceVisit === null || client.daysSinceVisit > 21)
+        .sort((a, b) => {
+          if (a.daysSinceVisit === null && b.daysSinceVisit === null) return a.razon_social.localeCompare(b.razon_social, 'es');
+          if (a.daysSinceVisit === null) return -1;
+          if (b.daysSinceVisit === null) return 1;
+          return b.daysSinceVisit - a.daysSinceVisit;
+        });
+
+      const zoneMap = new Map<string, { zone: string; total: number; visited21: number; critical: number; geolocated: number }>();
+      for (const client of coverage) {
+        const key = client.zone || 'Sin zona';
+        const zone = zoneMap.get(key) ?? { zone: key, total: 0, visited21: 0, critical: 0, geolocated: 0 };
+        zone.total += 1;
+        if (client.daysSinceVisit !== null && client.daysSinceVisit <= 21) zone.visited21 += 1;
+        if (client.daysSinceVisit === null || client.daysSinceVisit > 21) zone.critical += 1;
+        if (client.geo) zone.geolocated += 1;
+        zoneMap.set(key, zone);
+      }
+      const zones = [...zoneMap.values()]
+        .map((zone) => ({
+          ...zone,
+          coveragePct: zone.total > 0 ? Math.round((zone.visited21 / zone.total) * 1000) / 10 : 0,
+        }))
+        .sort((a, b) => b.critical - a.critical || b.total - a.total);
+
+      const creditAccounts = field
+        .listCreditStatuses()
+        .filter((credit) => credit.updatedAt !== null)
+        .map((credit) => {
+          const client = coverageAll.find((row) => row.cod_entidad === credit.cod_entidad);
+          return {
+            ...credit,
+            razon_social: client?.razon_social ?? companySummary(credit.cod_entidad).razon_social,
+            ownerId: client?.ownerId ?? '',
+            ownerName: client?.ownerName ?? 'Sin asignar',
+          };
+        })
+        .filter((credit) => matchesOwner(credit.ownerId));
+
+      const overdueCredits = creditAccounts.filter((credit) => credit.status === 'vencido' || credit.status === 'excedido');
+      const inventory = field.getInventory();
+      const lowStock = inventory.filter((item) => item.lowStock);
+
+      const totalPlanned = sellerRows.reduce((sum, row) => sum + row.plannedStops, 0);
+      const totalVisited = sellerRows.reduce((sum, row) => sum + row.visitedStops, 0);
+      const allDurations = rangeVisits
+        .map((visit) => visit.durationSec)
+        .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+      const travelGaps: number[] = [];
+      for (const sellerVisits of visitsBySeller.values()) {
+        const sorted = sellerVisits.slice().sort((a, b) => a.checkin.at.localeCompare(b.checkin.at));
+        for (let index = 1; index < sorted.length; index += 1) {
+          const previous = sorted[index - 1];
+          const current = sorted[index];
+          if (!previous.checkout) continue;
+          if (fieldDayKey(previous.checkout.at) !== fieldDayKey(current.checkin.at)) continue;
+          const gap = Math.round((Date.parse(current.checkin.at) - Date.parse(previous.checkout.at)) / 1000);
+          if (gap >= 0 && gap <= 6 * 3600) travelGaps.push(gap);
+        }
+      }
+
+      const recentVisits = rangeVisits
+        .slice()
+        .sort((a, b) => b.checkin.at.localeCompare(a.checkin.at))
+        .slice(0, 120);
+
+      const coveragePoints = coverage
+        .filter((client) => client.geo !== null)
+        .map((client) => ({
+          cod_entidad: client.cod_entidad,
+          razon_social: client.razon_social,
+          zone: client.zone,
+          estado: client.estado,
+          ciudad: client.ciudad,
+          ownerId: client.ownerId,
+          ownerName: client.ownerName,
+          geo: client.geo,
+          lastVisitAt: client.lastVisitAt,
+          daysSinceVisit: client.daysSinceVisit,
+          visitCount: client.visitCount,
+          geofenceAlerts: client.geofenceAlerts,
+          creditStatus: client.credit.status,
+        }));
+
+      res.json({
+        from,
+        to,
+        today,
+        generatedAt: new Date().toISOString(),
+        sellers,
+        kpis: {
+          plannedStops: totalPlanned,
+          visitedStops: totalVisited,
+          compliancePct: totalPlanned > 0 ? Math.round((totalVisited / totalPlanned) * 1000) / 10 : 0,
+          totalVisits: rangeVisits.length,
+          effectiveVisits: rangeVisits.filter((visit) => visit.outcome === 'efectiva').length,
+          sinGestionVisits: rangeVisits.filter((visit) => visit.outcome === 'sin_gestion').length,
+          geofenceAlerts: rangeVisits.filter((visit) => visit.geofenceAlert).length,
+          avgManagementSec: avgOrNull(allDurations),
+          avgTravelSec: avgOrNull(travelGaps),
+          clientsTotal: coverage.length,
+          clientsUnvisited21: unvisited.length,
+          coveragePct:
+            coverage.length > 0
+              ? Math.round(
+                  (coverage.filter((client) => client.daysSinceVisit !== null && client.daysSinceVisit <= 21).length /
+                    coverage.length) *
+                    1000,
+                ) / 10
+              : 0,
+          collectedUsd: roundMoney(rangePayments.reduce((sum, payment) => sum + payment.amountUsd, 0)),
+          collectedVes: roundMoney(rangePayments.reduce((sum, payment) => sum + payment.amountVes, 0)),
+          collectedEquivalentUsd: roundMoney(rangePayments.reduce((sum, payment) => sum + payment.totalUsd, 0)),
+          payments: rangePayments.length,
+          creditBalanceUsd: roundMoney(creditAccounts.reduce((sum, credit) => sum + credit.balanceUsd, 0)),
+          creditLimitUsd: roundMoney(creditAccounts.reduce((sum, credit) => sum + credit.limitUsd, 0)),
+          creditOverdueUsd: roundMoney(overdueCredits.reduce((sum, credit) => sum + credit.balanceUsd, 0)),
+          creditOverdueCount: overdueCredits.length,
+          lowStockCount: lowStock.length,
+        },
+        sellerRows,
+        daily,
+        coverage: coveragePoints,
+        zones,
+        unvisitedClients: unvisited.slice(0, 120),
+        recentVisits,
+        creditAccounts,
+        inventory: {
+          items: inventory,
+          lowStock,
+          totalSkus: inventory.length,
+          totalUnits: inventory.reduce((sum, item) => sum + item.stock, 0),
+          availableUnits: inventory.reduce((sum, item) => sum + item.available, 0),
+          stockValueUsd: roundMoney(inventory.reduce((sum, item) => sum + item.available * item.priceUsd, 0)),
+        },
+      });
+    }),
+  );
+
+  router.post(
+    '/field/routes',
+    canFieldManage,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const actor = fieldActor(req);
+      const route = field.createRoute((req.body ?? {}) as Record<string, unknown>, actor, fieldOwnerOptions(req.user!.tenantId));
+      auth.recordAudit(req.user!, 'field.route_create', `Ruta «${route.title}» · ${route.stops.length} parada(s) · ${route.ownerName}`);
+      res.status(201).json({ route });
+    }),
+  );
+
+  router.post(
+    '/field/routes/auto',
+    canFieldManage,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const actor = fieldActor(req);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const owner = resolveFieldOwner(body.ownerId, actor);
+      const date = parseFieldDay(body.date, field.caracasToday());
+      const rawDays = Number(body.daysSince ?? 21);
+      const daysSince = Math.min(180, Math.max(7, Number.isFinite(rawDays) ? Math.trunc(rawDays) : 21));
+      const rawLimit = Number(body.limit ?? 15);
+      const limit = Math.min(40, Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 15));
+      const zone = typeof body.zone === 'string' ? body.zone.trim() : '';
+      const { clients } = await buildFieldPortfolio(owner.id, owner.name);
+      const pool = clients
+        .filter((client) => {
+          if (client.lastVisitAt) {
+            if (fieldDayKey(client.lastVisitAt) === date) return false;
+            const days = (Date.now() - Date.parse(client.lastVisitAt)) / 86_400_000;
+            if (days < daysSince) return false;
+          }
+          if (zone) {
+            const target = normalizeFieldText(zone);
+            const haystack = normalizeFieldText(`${client.estado} ${client.ciudad} ${client.zone}`);
+            if (!haystack.includes(target)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const aTs = a.lastVisitAt ? Date.parse(a.lastVisitAt) : 0;
+          const bTs = b.lastVisitAt ? Date.parse(b.lastVisitAt) : 0;
+          if (aTs !== bTs) return aTs - bTs;
+          return (
+            (a.ciudad || '').localeCompare(b.ciudad || '', 'es') ||
+            a.razon_social.localeCompare(b.razon_social, 'es')
+          );
+        })
+        .slice(0, limit);
+      if (!pool.length) {
+        throw new workspace.HttpError(
+          422,
+          'No hay clientes de la cartera que cumplan el criterio (sin visita reciente o fuera de zona).',
+        );
+      }
+      const route = field.createRoute(
+        {
+          date,
+          title: `Ruta auto · ${zone || pool[0].ciudad || pool[0].estado || 'cartera'} · ${date}`,
+          zone: zone || [pool[0].estado, pool[0].ciudad].filter(Boolean).join(' / '),
+          notes: `Planificada automáticamente: clientes sin visita en ${daysSince}+ días${zone ? ` · zona ${zone}` : ''}.`,
+          ownerId: owner.id,
+          stops: pool.map((client) => ({
+            cod_entidad: client.cod_entidad,
+            name: client.razon_social,
+            address: client.address,
+            zone: client.zone,
+            rif: client.rif ?? '',
+            lat: client.geo?.lat ?? null,
+            lng: client.geo?.lng ?? null,
+            notes: client.lastVisitAt
+              ? `Última visita: ${client.lastVisitAt.slice(0, 10)} · ${client.lastReasonLabel ?? ''}`
+              : 'Sin visitas registradas',
+          })),
+        },
+        actor,
+        fieldOwnerOptions(req.user!.tenantId),
+      );
+      auth.recordAudit(
+        req.user!,
+        'field.route_auto',
+        `Ruta ${route.id} · ${pool.length} parada(s) · ${owner.name} · sin visita ${daysSince}+ días`,
+      );
+      res.status(201).json({ route, count: pool.length, daysSince });
+    }),
+  );
+
+  router.patch('/field/routes/:id', canFieldManage, (req, res) => {
+    const route = field.updateRoute(
+      String(req.params.id),
+      (req.body ?? {}) as Record<string, unknown>,
+      fieldActor(req),
+      fieldOwnerOptions(req.user!.tenantId),
+    );
+    res.json({ route });
+  });
+
+  router.delete('/field/routes/:id', canFieldManage, (req, res) => {
+    field.deleteRoute(String(req.params.id), fieldActor(req));
+    auth.recordAudit(req.user!, 'field.route_delete', `Ruta ${String(req.params.id)} eliminada`);
+    res.json({ ok: true });
+  });
+
+  router.post('/field/prospects', canFieldManage, (req, res) => {
+    const result = field.saveProspect((req.body ?? {}) as Record<string, unknown>, fieldActor(req));
+    if (!result.duplicate) {
+      auth.recordAudit(req.user!, 'field.prospect', `Prospecto «${result.prospect.name}» registrado en campo`);
+    }
+    res.status(result.duplicate ? 200 : 201).json(result);
+  });
+
+  router.patch('/field/prospects/:id', canFieldManage, (req, res) => {
+    const prospect = field.updateProspect(
+      String(req.params.id),
+      (req.body ?? {}) as Record<string, unknown>,
+      fieldActor(req),
+    );
+    res.json({ prospect });
+  });
+
+  router.post('/field/visits', canFieldManage, ah(async (req, res) => {
+    const result = field.saveVisit((req.body ?? {}) as Record<string, unknown>, fieldActor(req));
+    if (!result.duplicate) {
+      const visit = result.visit;
+      auth.recordAudit(
+        req.user!,
+        'field.visit',
+        `Visita a ${visit.clientName} · ${visit.outcome === 'efectiva' ? 'efectiva' : 'sin gestión'}${visit.geofenceAlert ? ' · alerta de geocerca' : ''}`,
+      );
+    }
+    res.status(result.duplicate ? 200 : 201).json(result);
+  }));
+
+  router.post(
+    '/field/sync',
+    canFieldManage,
+    rateLimit('field-sync', 30, 60, 'sincronizaciones de campo'),
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const actor = fieldActor(req);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const routes = Array.isArray(body.routes) ? (body.routes as Record<string, unknown>[]) : [];
+      const photos = Array.isArray(body.photos) ? (body.photos as Record<string, unknown>[]) : [];
+      const prospects = Array.isArray(body.prospects) ? (body.prospects as Record<string, unknown>[]) : [];
+      const visits = Array.isArray(body.visits) ? (body.visits as Record<string, unknown>[]) : [];
+      const payments = Array.isArray(body.payments) ? (body.payments as Record<string, unknown>[]) : [];
+      if (routes.length > 10) throw new workspace.HttpError(422, 'Máximo 10 rutas por lote.');
+      if (photos.length > 30) throw new workspace.HttpError(422, 'Máximo 30 adjuntos por lote.');
+      if (prospects.length > 25) throw new workspace.HttpError(422, 'Máximo 25 prospectos por lote.');
+      if (visits.length > 25) throw new workspace.HttpError(422, 'Máximo 25 visitas por lote.');
+      if (payments.length > 25) throw new workspace.HttpError(422, 'Máximo 25 cobros por lote.');
+
+      type SyncResult = { id: string; ok: boolean; duplicate?: boolean; error?: string };
+      const result: {
+        routes: SyncResult[];
+        photos: SyncResult[];
+        prospects: SyncResult[];
+        visits: SyncResult[];
+        payments: SyncResult[];
+      } = { routes: [], photos: [], prospects: [], visits: [], payments: [] };
+      const fail = (error: unknown) => (error instanceof Error ? error.message : 'Error al procesar el registro');
+
+      for (const route of routes) {
+        const id = String(route.id ?? '');
+        try {
+          const existed = field.listAllRoutes().some((item) => item.id === id);
+          const saved = field.createRoute(route, actor, fieldOwnerOptions(req.user!.tenantId));
+          result.routes.push({ id: saved.id, ok: true, duplicate: existed });
+        } catch (error) {
+          result.routes.push({ id, ok: false, error: fail(error) });
+        }
+      }
+      for (const photo of photos) {
+        const id = String(photo.id ?? '');
+        try {
+          const saved = field.saveAttachment(photo, { id: actor.id });
+          result.photos.push({ id: saved.attachment.id, ok: true, duplicate: saved.duplicate });
+        } catch (error) {
+          result.photos.push({ id, ok: false, error: fail(error) });
+        }
+      }
+      for (const prospect of prospects) {
+        const id = String(prospect.id ?? '');
+        try {
+          const saved = field.saveProspect(prospect, actor);
+          result.prospects.push({ id: saved.prospect.id, ok: true, duplicate: saved.duplicate });
+        } catch (error) {
+          result.prospects.push({ id, ok: false, error: fail(error) });
+        }
+      }
+      for (const visit of visits) {
+        const id = String(visit.id ?? '');
+        try {
+          const saved = field.saveVisit(visit, actor);
+          result.visits.push({ id: saved.visit.id, ok: true, duplicate: saved.duplicate });
+        } catch (error) {
+          result.visits.push({ id, ok: false, error: fail(error) });
+        }
+      }
+      for (const payment of payments) {
+        const id = String(payment.id ?? '');
+        try {
+          const saved = field.savePayment(payment, actor);
+          result.payments.push({ id: saved.payment.id, ok: true, duplicate: saved.duplicate });
+        } catch (error) {
+          result.payments.push({ id, ok: false, error: fail(error) });
+        }
+      }
+
+      const all = [...result.routes, ...result.photos, ...result.prospects, ...result.visits, ...result.payments];
+      const summary = {
+        received: all.length,
+        saved: all.filter((item) => item.ok && !item.duplicate).length,
+        duplicates: all.filter((item) => item.ok && item.duplicate).length,
+        errors: all.filter((item) => !item.ok).length,
+      };
+      if (summary.saved > 0) {
+        auth.recordAudit(
+          req.user!,
+          'field.sync',
+          `Lote de campo: ${result.routes.filter((i) => i.ok).length} ruta(s), ${result.photos.filter((i) => i.ok).length} adjunto(s), ${result.prospects.filter((i) => i.ok).length} prospecto(s), ${result.visits.filter((i) => i.ok).length} visita(s), ${result.payments.filter((i) => i.ok).length} cobro(s)`,
+        );
+      }
+      res.json({ ok: true, serverTime: new Date().toISOString(), results: result, summary });
+    }),
+  );
+
+  router.get('/field/photos/:id', canFieldAccess, (req, res) => {
+    const attachment = field.getAttachment(String(req.params.id));
+    if (!attachment) throw new workspace.HttpError(404, 'Adjunto no encontrado.');
+    const canSupervise = req.user!.permissions.includes('field.supervise');
+    if (!canSupervise && attachment.uploadedBy !== req.user!.id) {
+      throw new workspace.HttpError(403, 'No tienes acceso a este adjunto.');
+    }
+    const file = path.join(field.FIELD_UPLOADS_DIR, attachment.filename);
+    if (!fs.existsSync(file)) throw new workspace.HttpError(404, 'Archivo de adjunto no encontrado.');
+    res.setHeader('Content-Type', attachment.mime);
+    res.setHeader('Content-Length', String(attachment.size));
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `inline; filename="${attachment.id}.${attachment.filename.split('.').pop() ?? 'bin'}"`);
+    fs.createReadStream(file).pipe(res);
+  });
+
+  router.patch('/field/settings', canFieldSupervise, (req, res) => {
+    const settings = field.updateFieldSettings((req.body ?? {}) as Record<string, unknown>);
+    auth.recordAudit(req.user!, 'field.settings', `Radio de geocerca actualizado a ${settings.geofenceRadiusM} m`);
+    res.json({ settings });
+  });
+
+  router.patch('/field/credit/:cod', canFieldSupervise, (req, res) => {
+    const credit = field.setCreditAccount(String(req.params.cod), (req.body ?? {}) as Record<string, unknown>, {
+      id: req.user!.id,
+      name: req.user!.name,
+    });
+    auth.recordAudit(
+      req.user!,
+      'field.credit',
+      `Crédito de #${credit.cod_entidad}: cupo $${credit.limitUsd.toFixed(2)} · saldo $${credit.balanceUsd.toFixed(2)} · ${credit.status}`,
+    );
+    res.json({ credit });
+  });
+
+  router.patch('/field/inventory/:sku', canFieldSupervise, (req, res) => {
+    const item = field.updateInventory(String(req.params.sku), (req.body ?? {}) as Record<string, unknown>, {
+      name: req.user!.name,
+    });
+    auth.recordAudit(
+      req.user!,
+      'field.inventory',
+      `Inventario ${item.sku}: stock ${item.stock}, reservado ${item.reserved}, precio $${item.priceUsd.toFixed(2)}`,
+    );
+    res.json({ item, inventory: field.getInventory() });
+  });
+
+
+
+  /* -------------------- Inteligencia de droguería ------------------ */
+  // Combina la analítica de mercado con el snapshot del ERP (cuentas y
+  // cartera) para priorizar farmacias objetivo, share of wallet, cross-sell
+  // y clientes en riesgo. Preparado para datos reales vía integración.
+
+  const canDrogueriaIntel = auth.requirePermission('opportunities.view');
+
+  router.get(
+    '/drogueria/intel',
+    canDrogueriaIntel,
+    rateLimit('drogueria-intel', 40, 60, 'consultas de inteligencia de droguería'),
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const tenantId = selectedTenantId(req);
+      const settings = erp.getStatus(tenantId).settings;
+      const originCode = settings.originCode;
+      const originEntity = lookupCodesSync([originCode])[0] ?? null;
+      const snapshot = erp.getSnapshot(tenantId);
+      const erpAccountsByEntity = new Map<string, erp.ErpAccount>();
+      for (const account of snapshot.cuentas) {
+        if (account.cod_entidad) erpAccountsByEntity.set(account.cod_entidad, account);
+      }
+      const warnings: string[] = [];
+      const settle = async <T,>(path: string, query: Query): Promise<T | null> => {
+        try {
+          const raw = await cachedGet<T>(path, query, TTL.analytics);
+          return localizePayload(raw);
+        } catch (error) {
+          warnings.push(`${path.split('/')[1] ?? 'fuente'}: ${error instanceof Error ? error.message : 'sin respuesta'}`);
+          return null;
+        }
+      };
+      const [oppsRaw, sowRaw, churnRaw, crossRaw] = await Promise.all([
+        settle<{ opportunities?: Array<Record<string, unknown>>; total?: number; disclaimer?: string }>(
+          `analytics/opportunities/${encodeURIComponent(originCode)}`,
+          { limite: 200, meses: 12 },
+        ),
+        settle<{ items?: Array<Record<string, unknown>>; total?: number; disclaimer?: string }>(
+          'analytics/relationships/sow',
+          { cod_sicm_origen: originCode, meses: 6, limite: 100 },
+        ),
+        settle<{ items?: Array<Record<string, unknown>>; total?: number; disclaimer?: string }>(
+          'analytics/relationships/churn',
+          { cod_sicm_origen: originCode, meses: 6, limite: 100 },
+        ),
+        settle<{ items?: Array<Record<string, unknown>>; total?: number; disclaimer?: string }>(
+          'analytics/relationships/cross-sell',
+          { cod_sicm_origen: originCode, meses: 6, limite: 60 },
+        ),
+      ]);
+
+      const rawOpps = Array.isArray(oppsRaw?.opportunities) ? oppsRaw!.opportunities! : [];
+      const maxEnvios = Math.max(1, ...rawOpps.map((item) => Number(item.envios_mercado ?? 0) || 0));
+      const farmaciaTypeRegex = /farmacia|cl[ií]nica|ambulatorio|hospital|centro de salud|consultorio/i;
+      const opportunities = rawOpps
+        .filter((item) => String(item.cod_entidad ?? '') !== originCode)
+        .map((item) => {
+          const cod = String(item.cod_entidad ?? '');
+          const entity = lookupCodesSync([cod])[0] ?? null;
+          const tipo = entity?.tipo ?? '';
+          const envios = Number(item.envios_mercado ?? 0) || 0;
+          const proveedores = Number(item.proveedores ?? 0) || 0;
+          const erpAccount = erpAccountsByEntity.get(cod) ?? null;
+          const score = Math.round(
+            Math.min(
+              100,
+              70 * (Math.log1p(envios) / Math.log1p(maxEnvios)) +
+                30 * (1 - Math.min(1, proveedores / 100)) +
+                (erpAccount ? 0 : 6),
+            ),
+          );
+          return {
+            cod_entidad: cod,
+            razon_social: String(item.razon_social ?? entity?.razon_social ?? `Entidad #${cod}`),
+            edo_ciudad: String(item.edo_ciudad ?? [entity?.estado, entity?.ciudad].filter(Boolean).join('/')),
+            estado: entity?.estado ?? String(item.edo_ciudad ?? '').split('/')[0]?.trim() ?? '',
+            ciudad: entity?.ciudad ?? String(item.edo_ciudad ?? '').split('/')[1]?.trim() ?? '',
+            tipo,
+            esFarmacia: farmaciaTypeRegex.test(tipo),
+            envios_mercado: envios,
+            proveedores,
+            enCarteraERP: Boolean(erpAccount),
+            vendedorNombre: erpAccount?.vendedor_nombre ?? null,
+            prioridadScore: score,
+            prioridad: score >= 70 ? 'alta' : score >= 45 ? 'media' : 'baja',
+          };
+        })
+        .sort((a, b) => b.prioridadScore - a.prioridadScore || b.envios_mercado - a.envios_mercado);
+
+      const farmacias = opportunities.filter((item) => item.esFarmacia);
+      const topZonesMap = new Map<string, { zona: string; farmacias: number; envios: number }>();
+      for (const item of farmacias) {
+        const zona = [item.estado, item.ciudad].filter(Boolean).join(' / ') || 'Sin zona';
+        const entry = topZonesMap.get(zona) ?? { zona, farmacias: 0, envios: 0 };
+        entry.farmacias += 1;
+        entry.envios += item.envios_mercado;
+        topZonesMap.set(zona, entry);
+      }
+      const topZonas = [...topZonesMap.values()].sort((a, b) => b.envios - a.envios).slice(0, 8);
+
+      const sowItems = (Array.isArray(sowRaw?.items) ? sowRaw!.items! : [])
+        .map((item) => {
+          const cod = String(item.cod_entidad ?? '');
+          const account = erpAccountsByEntity.get(cod) ?? null;
+          const unidadesMias = Number(item.unidades_mias ?? 0) || 0;
+          const unidadesTotal = Number(item.unidades_total ?? 0) || 0;
+          return {
+            cod_entidad: cod,
+            razon_social: String(item.razon_social ?? account?.nombre ?? `Entidad #${cod}`),
+            estado: String(item.estado ?? ''),
+            tipo: lookupCodesSync([cod])[0]?.tipo ?? '',
+            unidades_mias: unidadesMias,
+            unidades_total: unidadesTotal,
+            envios_mios: Number(item.envios_mios ?? 0) || 0,
+            envios_total: Number(item.envios_total ?? 0) || 0,
+            proveedores: Number(item.proveedores ?? 0) || 0,
+            ultima: String(item.ultima ?? ''),
+            share: Number(item.share ?? 0) || 0,
+            tier: String(item.tier ?? 'marginal'),
+            brecha_unidades: Math.max(0, unidadesTotal - unidadesMias),
+            enCarteraERP: Boolean(account),
+            vendedorNombre: account?.vendedor_nombre ?? null,
+          };
+        })
+        .sort((a, b) => b.brecha_unidades - a.brecha_unidades || a.share - b.share);
+      const tierCounts: Record<string, number> = {};
+      for (const item of sowItems) tierCounts[item.tier] = (tierCounts[item.tier] ?? 0) + 1;
+      const averageShare = sowItems.length
+        ? Math.round((sowItems.reduce((sum, item) => sum + item.share, 0) / sowItems.length) * 1000) / 1000
+        : 0;
+
+      const riskRank: Record<string, number> = { alto: 0, medio: 1, bajo: 2 };
+      const churnItems = (Array.isArray(churnRaw?.items) ? churnRaw!.items! : [])
+        .map((item) => {
+          const cod = String(item.cod_entidad ?? '');
+          const account = erpAccountsByEntity.get(cod) ?? null;
+          return {
+            cod_entidad: cod,
+            razon_social: String(item.razon_social ?? account?.nombre ?? `Entidad #${cod}`),
+            estado: String(item.estado ?? ''),
+            unidades_reciente: Number(item.unidades_reciente ?? 0) || 0,
+            unidades_previa: Number(item.unidades_previa ?? 0) || 0,
+            envios_total: Number(item.envios_total ?? 0) || 0,
+            dias_activos: Number(item.dias_activos ?? 0) || 0,
+            primera: String(item.primera ?? ''),
+            ultima: String(item.ultima ?? ''),
+            variacion: Number(item.variacion ?? 0) || 0,
+            dias_sin_compra: Number(item.dias_sin_compra ?? 0) || 0,
+            intervalo_promedio: Number(item.intervalo_promedio ?? 0) || 0,
+            ratio_cadencia: Number(item.ratio_cadencia ?? 0) || 0,
+            riesgo: String(item.riesgo ?? 'bajo'),
+            enCarteraERP: Boolean(account),
+            vendedorNombre: account?.vendedor_nombre ?? null,
+          };
+        })
+        .sort(
+          (a, b) =>
+            (riskRank[a.riesgo] ?? 3) - (riskRank[b.riesgo] ?? 3) ||
+            b.dias_sin_compra - a.dias_sin_compra ||
+            b.unidades_previa - a.unidades_previa,
+        );
+
+      const crossSellItems = (Array.isArray(crossRaw?.items) ? crossRaw!.items! : [])
+        .map((item) => ({
+          producto: String(item.producto ?? ''),
+          unidades_clientes: Number(item.unidades_clientes ?? 0) || 0,
+          unidades_mias: Number(item.unidades_mias ?? 0) || 0,
+          oportunidad: Number(item.oportunidad ?? 0) || 0,
+          clientes_compra: Number(item.clientes_compra ?? 0) || 0,
+        }))
+        .filter((item) => item.producto && !/no est[aá] registrado/i.test(item.producto) && item.oportunidad > 0)
+        .sort((a, b) => b.oportunidad - a.oportunidad);
+
+      const erpStatus = erp.getStatus(tenantId);
+      res.json({
+        generatedAt: new Date().toISOString(),
+        origin: {
+          cod_entidad: originCode,
+          razon_social: originEntity?.razon_social ?? settings.originName,
+          tipo: originEntity?.tipo ?? '',
+          estado: originEntity?.estado ?? '',
+          ciudad: originEntity?.ciudad ?? '',
+          rif: originEntity?.rif ?? null,
+        },
+        windows: {
+          oportunidadesMeses: 12,
+          relacionesMeses: 6,
+        },
+        erp: {
+          source: erpStatus.settings.source,
+          lastSyncAt: erpStatus.settings.lastSyncAt,
+          accountsCount: erpStatus.counts.cuentas,
+          matchedAccounts: opportunities.filter((item) => item.enCarteraERP).length,
+        },
+        opportunities,
+        opportunitySummary: {
+          count: opportunities.length,
+          farmacias: farmacias.length,
+          otros: opportunities.length - farmacias.length,
+          altaPrioridad: farmacias.filter((item) => item.prioridad === 'alta').length,
+          topZonas,
+          disclaimer: oppsRaw?.disclaimer ?? null,
+        },
+        sow: {
+          items: sowItems,
+          total: Number(sowRaw?.total ?? sowItems.length) || sowItems.length,
+          tierCounts,
+          averageShare,
+          disclaimer: sowRaw?.disclaimer ?? null,
+        },
+        churn: {
+          items: churnItems,
+          total: Number(churnRaw?.total ?? churnItems.length) || churnItems.length,
+          disclaimer: churnRaw?.disclaimer ?? null,
+        },
+        crossSell: {
+          items: crossSellItems,
+          total: Number(crossRaw?.total ?? crossSellItems.length) || crossSellItems.length,
+          disclaimer: crossRaw?.disclaimer ?? null,
+        },
+        warnings,
+      });
+    }),
+  );
+
+  /* --------------------- Tablero gerencial (G) --------------------- */
+
+  const canGerenciaDashboard = auth.requireAnyPermission(['crm.view_all']);
+  const canViewErpStatus = auth.requireAnyPermission(['admin.integrations.view', 'admin.integrations.manage']);
+  const canManageErp = auth.requirePermission('admin.integrations.manage');
+
+  router.get(
+    '/gerencia/dashboard',
+    canGerenciaDashboard,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const today = erp.caracasToday();
+      const toRaw = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : today;
+      const fromRaw = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : shiftFieldDay(today, -29);
+      const checkDay = (value: string, label: string): string => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(`${value}T00:00:00Z`))) {
+          throw new workspace.HttpError(422, `${label}: fecha inválida (AAAA-MM-DD).`);
+        }
+        return value;
+      };
+      const to = checkDay(toRaw, 'Hasta');
+      const from = checkDay(fromRaw, 'Desde');
+      if (from > to) throw new workspace.HttpError(422, 'El rango de fechas es inválido.');
+      const rangeDays = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
+      if (rangeDays > 180) throw new workspace.HttpError(422, 'El rango máximo del tablero es de 180 días.');
+
+      const tenantId = selectedTenantId(req);
+      const snapshot = erp.getSnapshot(tenantId);
+      const dashboard = erp.buildErpDashboard(snapshot, from, to, tenantId);
+
+      // Superposición con la operación de campo (offline) y el CRM.
+      const fieldRoutes = field.listAllRoutes(from, to);
+      const fieldVisits = field.listVisitsInRange(from, to);
+      const fieldPayments = field.listPaymentsInRange(from, to);
+      const visitedStopIds = new Set(fieldVisits.map((visit) => visit.stopId).filter(Boolean));
+      const plannedStops = fieldRoutes.reduce((sum, route) => sum + route.stops.length, 0);
+      const visitedStops = fieldRoutes.reduce(
+        (sum, route) => sum + route.stops.filter((stop) => stop.status === 'visitado' || stop.visitId || visitedStopIds.has(stop.id)).length,
+        0,
+      );
+      const crmDeals = crm.getCrmData({ id: req.user!.id, name: req.user!.name, canViewAll: true }, []).deals;
+      const openDeals = crmDeals.filter((deal) => deal.stage !== 'ganado' && deal.stage !== 'perdido');
+      const fieldOps = {
+        visitas: fieldVisits.length,
+        efectivas: fieldVisits.filter((visit) => visit.outcome === 'efectiva').length,
+        sinGestion: fieldVisits.filter((visit) => visit.outcome === 'sin_gestion').length,
+        rutas: fieldRoutes.length,
+        paradasPlanificadas: plannedStops,
+        paradasVisitadas: visitedStops,
+        cumplimientoRutaPct: plannedStops > 0 ? Math.round((visitedStops / plannedStops) * 1000) / 10 : 0,
+        cobranzaCampoUsd: roundMoney(fieldPayments.reduce((sum, payment) => sum + payment.totalUsd, 0)),
+        alertasGeocerca: fieldVisits.filter((visit) => visit.geofenceAlert).length,
+      };
+      const crmOps = {
+        oportunidadesAbiertas: openDeals.length,
+        pipelineUsd: roundMoney(openDeals.filter((deal) => (deal.currency || 'USD').toUpperCase() !== 'VES').reduce((sum, deal) => sum + deal.amount, 0)),
+        pipelineVes: roundMoney(openDeals.filter((deal) => (deal.currency || '').toUpperCase() === 'VES').reduce((sum, deal) => sum + deal.amount, 0)),
+        ganadas: crmDeals.filter((deal) => deal.stage === 'ganado').length,
+      };
+      const erpStatus = erp.getStatus(tenantId);
+      res.json({
+        ...dashboard,
+        integration: {
+          source: erpStatus.settings.source,
+          lastSyncAt: erpStatus.settings.lastSyncAt,
+          lastSyncStatus: erpStatus.settings.lastSyncStatus,
+          lastSyncMessage: erpStatus.settings.lastSyncMessage,
+          version: erpStatus.settings.snapshotVersion,
+          originCode: erpStatus.settings.originCode,
+          originName: erpStatus.settings.originName,
+          pullConfigured: erpStatus.pullConfigured,
+        },
+        fieldOps,
+        crmOps,
+      });
+    }),
+  );
+
+  /* ---------------- Administración de integraciones ERP ------------ */
+
+  function erpAdminPayload(req: Request, tenantId: string) {
+    return {
+      ...erp.getStatus(tenantId),
+      accounts: erp.listOriginAccounts(tenantId),
+      tenant: tenants.getTenant(tenantId),
+      tenants: req.user!.roleId === 'superadmin' ? tenants.listTenants() : undefined,
+      connectors: listConnectorDefs(),
+      connections: erp.listConnections(tenantId),
+    };
+  }
+
+  function connectorDisplayName(id: string): string {
+    return getConnector(id)?.def.name ?? id;
+  }
+
+  router.get('/admin/integrations/erp', canViewErpStatus, (req, res) => {
+    const tenantId = selectedTenantId(req);
+    res.json(erpAdminPayload(req, tenantId));
+  });
+
+  router.patch('/admin/integrations/erp', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const originCode = String(req.body?.originCode ?? '').trim();
+    if (!originCode) throw new workspace.HttpError(422, 'Indica el código de la droguería en el catálogo.');
+    const settings = erp.setOrigin(originCode, req.user!.name, tenantId);
+    auth.recordAudit(req.user!, 'integration.origin', `Droguería configurada: ${settings.originName} (#${settings.originCode})`);
+    res.json(erpAdminPayload(req, tenantId));
+  });
+
+  router.post('/admin/integrations/erp/key', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const created = erp.createIntegrationKey(tenantId);
+    auth.recordAudit(req.user!, 'integration.key', `Clave de integración ERP generada (${created.preview})`);
+    res.json({ ...created, status: erpAdminPayload(req, tenantId) });
+  });
+
+  router.post('/admin/integrations/erp/demo', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    erp.resetDemo(req.user!.name, tenantId);
+    auth.recordAudit(req.user!, 'integration.demo', 'Snapshot de demostración restaurado');
+    res.json(erpAdminPayload(req, tenantId));
+  });
+
+  router.post(
+    '/admin/integrations/erp/pull',
+    canManageErp,
+    ah(async (req, res) => {
+      const tenantId = selectedTenantId(req, { allowBody: true });
+      const result = await erp.pullFromErp(tenantId);
+      auth.recordAudit(
+        req.user!,
+        'integration.pull',
+        `Sincronización ERP (${result.version}): ${result.counts.cuentas} cuentas, ${result.counts.pedidos} pedidos`,
+      );
+      res.json({ ok: true, ...result, status: erpAdminPayload(req, tenantId) });
+    }),
+  );
+
+  /* Conectores ERP nativos (Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP B1, SAP S/4HANA) */
+
+  router.put('/admin/integrations/erp/connections/:connector', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const connectorId = String(req.params.connector);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const connection = erp.saveConnection(
+      tenantId,
+      connectorId,
+      {
+        publicConfig: body.publicConfig as Record<string, unknown> | undefined,
+        secrets: body.secrets as Record<string, unknown> | undefined,
+        clearSecrets: body.clearSecrets,
+      },
+      req.user!.name,
+    );
+    const configured = connection.configured ? 'configuración completa' : `faltan ${connection.missingFields.length} campo(s)`;
+    auth.recordAudit(req.user!, 'integration.connector_save', `Conector ${connectorDisplayName(connectorId)} guardado (${configured})`);
+    res.json({ ok: true, connection, status: erpAdminPayload(req, tenantId) });
+  });
+
+  router.delete('/admin/integrations/erp/connections/:connector', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const connectorId = String(req.params.connector);
+    erp.deleteConnection(tenantId, connectorId);
+    auth.recordAudit(req.user!, 'integration.connector_delete', `Conector ${connectorDisplayName(connectorId)} eliminado`);
+    res.json({ ok: true, status: erpAdminPayload(req, tenantId) });
+  });
+
+  router.post(
+    '/admin/integrations/erp/connections/:connector/test',
+    canManageErp,
+    rateLimit('erp-connector-test', 30, 60, 'pruebas de conexión ERP'),
+    ah(async (req, res) => {
+      const tenantId = selectedTenantId(req, { allowBody: true });
+      const connectorId = String(req.params.connector);
+      const result = await erp.testConnection(tenantId, connectorId);
+      auth.recordAudit(
+        req.user!,
+        'integration.connector_test',
+        `Conector ${connectorDisplayName(connectorId)}: ${result.ok ? 'conexión verificada' : 'falló'} — ${result.message.slice(0, 160)}`,
+      );
+      res.json({ ...result, status: erpAdminPayload(req, tenantId) });
+    }),
+  );
+
+  router.post(
+    '/admin/integrations/erp/connections/:connector/sync',
+    canManageErp,
+    rateLimit('erp-connector-sync', 12, 60, 'sincronizaciones de conectores ERP'),
+    ah(async (req, res) => {
+      const tenantId = selectedTenantId(req, { allowBody: true });
+      const connectorId = String(req.params.connector);
+      try {
+        const result = await erp.syncConnection(tenantId, connectorId);
+        auth.recordAudit(
+          req.user!,
+          'integration.connector_sync',
+          `Conector ${connectorDisplayName(connectorId)} sincronizado (${result.version}): ${result.counts.cuentas} cuentas, ${result.counts.pedidos} pedidos`,
+        );
+        res.json({ ...result, status: erpAdminPayload(req, tenantId) });
+      } catch (error) {
+        auth.recordAudit(
+          req.user!,
+          'integration.connector_sync_error',
+          `Conector ${connectorDisplayName(connectorId)} falló: ${error instanceof Error ? error.message.slice(0, 180) : 'error'}`,
+        );
+        throw error;
+      }
+    }),
+  );
+
+
+
+  /* ---------------------- Visitadores médicos ----------------------- */
+
+  const canVisitadores = auth.requirePermission('opportunities.view');
+
+  router.get(
+    '/visitadores/ranking',
+    canVisitadores,
+    rateLimit('visitadores', 60, 60, 'consultas de visitadores médicos'),
+    ah(async (_req, res) => {
+      res.json(await visitadores.getVisitadoresRanking());
+    }),
+  );
+
+  router.get(
+    '/visitadores/:cod',
+    canVisitadores,
+    rateLimit('visitadores', 120, 60, 'consultas de visitadores médicos'),
+    ah(async (req, res) => {
+      res.json(await visitadores.getVisitadorDetail(String(req.params.cod)));
+    }),
+  );
+
+  /* ------------------------- Manejo de errores --------------------- */
+
+  router.use((_req, res) => {
+    res.status(404).json({ error: 'Ruta no encontrada' });
+  });
+
+  router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    if (error instanceof ApiError) {
+      res.status(error.status).json({ error: error.detail, detail: error.detail, source: 'datos' });
+      return;
+    }
+    if (error instanceof workspace.HttpError) {
+      res.status(error.status).json({ error: error.message });
+      return;
+    }
+    console.error('[api] error no controlado:', error);
+    res.status(500).json({ error: 'Error interno del servidor' });
+  });
+
+  return router;
+}

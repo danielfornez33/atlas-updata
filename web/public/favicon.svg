@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="fav-bg" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fafaf8"/>
+      <stop offset="1" stop-color="#e7e7e3"/>
+    </linearGradient>
+    <linearGradient id="fav-mark" x1="22" y1="10" x2="46" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#86ff63"/>
+      <stop offset="0.42" stop-color="#4ce829"/>
+      <stop offset="0.78" stop-color="#35d91f"/>
+      <stop offset="1" stop-color="#23bd12"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#fav-bg)"/>
+  <g transform="translate(13.5 7) scale(0.132)">
+    <path fill="url(#fav-mark)" fill-rule="evenodd" clip-rule="evenodd" d="M100 8C138 50 208 102 254.9 167.2A126 126 0 1 1 70.4 134.7C64 98 78 44 100 8ZM224 234A76 76 0 1 0 72 234A76 76 0 1 0 224 234Z"/>
+  </g>
+</svg>

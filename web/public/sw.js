@@ -1,5 +1,5 @@
 /* Updata · Service Worker de la PWA (shell instalable + operación offline) */
-const CACHE = 'updata-shell-v5';
+const CACHE = 'updata-shell-v6';
 const CORE = [
   '/',
   '/index.html',
@@ -9,6 +9,7 @@ const CORE = [
   '/icon-maskable-512.png',
   '/favicon.svg',
   '/updata-mark.svg',
+  '/updata-sidebar-icon.png',
 ];
 
 self.addEventListener('install', (event) => {

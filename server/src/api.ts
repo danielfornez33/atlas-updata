@@ -32,6 +32,7 @@ import * as erp from './erp.js';
 import * as visitadores from './visitadores.js';
 import * as rates from './rates.js';
 import * as tenants from './tenants.js';
+import * as apiKeys from './apiKeys.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
@@ -255,8 +256,8 @@ function protectContacts<T>(value: T, user?: auth.PublicUser): T {
     const source = value as Record<string, unknown>;
     const output: Record<string, unknown> = {};
     for (const [key, raw] of Object.entries(source)) output[key] = protectContacts(raw, user);
-    if ('cod_entidad' in output && PREMIUM_FIELDS.some((field) => field in output)) {
-      const cod = String(output.cod_entidad ?? '');
+    if (('cod_entidad' in output || 'cod_sicm' in output) && PREMIUM_FIELDS.some((field) => field in output)) {
+      const cod = String(output.cod_entidad ?? output.cod_sicm ?? '');
       const canContacts = user.permissions.includes('contacts.view');
       const locked: string[] = [];
       if (!canContacts) {
@@ -318,7 +319,11 @@ function consumeRate(key: string, limit: number, windowMs: number): { allowed: b
 function rateLimit(bucket: string, limit: number, windowSec: number, label: string) {
   const windowMs = windowSec * 1000;
   return (req: Request, res: Response, next: NextFunction): void => {
-    const identity = req.user ? `user:${req.user.id}` : `ip:${req.ip ?? 'unknown'}`;
+    const identity = req.apiKey
+      ? `apikey:${req.apiKey.id}`
+      : req.user
+        ? `user:${req.user.id}`
+        : `ip:${req.ip ?? 'unknown'}`;
     const key = `${identity}:${bucket}`;
     const result = consumeRate(key, limit, windowMs);
     if (!result.allowed) {
@@ -390,7 +395,11 @@ export function createApiRouter(): Router {
     res.json = ((body: unknown) => {
       let payload = localizePayload(body);
       const url = req.originalUrl || req.url || '';
-      const protect = Boolean(req.user) && !url.startsWith('/api/admin') && !url.startsWith('/api/auth');
+      const protect =
+        Boolean(req.user) &&
+        !url.startsWith('/api/admin') &&
+        !url.startsWith('/api/auth') &&
+        !url.startsWith('/api/v1');
       if (protect) payload = protectContacts(payload, req.user);
       return originalJson(payload);
     }) as typeof res.json;
@@ -471,6 +480,292 @@ export function createApiRouter(): Router {
       res.json({ ok: true, ...result });
     }),
   );
+
+  /* ------------------- API pública v1 (claves API) ------------------ */
+  // Autenticación independiente de la sesión web: Authorization: Bearer upd_live_… o x-api-key.
+  // Cada clave pertenece a una organización y solo habilita los permisos (scopes) concedidos.
+
+  function apiViewer(req: Request): auth.PublicUser {
+    const key = req.apiKey!;
+    const now = key.createdAt;
+    return {
+      id: `api:${key.id}`,
+      name: `API · ${key.name}`,
+      email: 'api@updata.local',
+      tenantId: req.apiTenantId!,
+      roleId: 'vendedor',
+      roleName: 'API',
+      permissions: ['contacts.view'],
+      overrides: { allow: [], deny: [] },
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+      lastLoginAt: null,
+    };
+  }
+
+  function apiActor(req: Request) {
+    const key = req.apiKey!;
+    return { id: key.id, name: `API · ${key.name}`, email: 'api@updata.local' };
+  }
+
+  const v1 = Router();
+
+  v1.get(
+    '/me',
+    apiKeys.requireApiKey(),
+    rateLimit('v1-me', 60, 60, 'consultas de clave API'),
+    (req, res) => {
+      const key = req.apiKey!;
+      const tenant = tenants.getTenant(req.apiTenantId!)!;
+      res.json({
+        key: {
+          id: key.id,
+          name: key.name,
+          preview: key.preview,
+          scopes: key.scopes,
+          active: key.active,
+          createdAt: key.createdAt,
+          lastUsedAt: key.lastUsedAt,
+          expiresAt: key.expiresAt,
+        },
+        tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug },
+        apiVersion: 'v1',
+        baseUrl: '/api/v1',
+      });
+    },
+  );
+
+  v1.get(
+    '/catalog/facets',
+    apiKeys.requireApiKey(['catalog:read']),
+    rateLimit('v1-catalog-facets', 60, 60, 'facetas de catálogo API'),
+    ah(async (req, res) => {
+      const state = await ensureCatalog();
+      const segment = firstString(req.query.segmento);
+      if (segment === 'comercial') {
+        const items = state.items.filter((item) => isExplorerEntityType(item.tipo));
+        const tipoCounts = new Map<string, number>();
+        const estadoCounts = new Map<string, number>();
+        for (const item of items) {
+          const tipo = item.tipo || 'Sin clasificar';
+          const estado = item.estado || 'Sin estado';
+          tipoCounts.set(tipo, (tipoCounts.get(tipo) ?? 0) + 1);
+          estadoCounts.set(estado, (estadoCounts.get(estado) ?? 0) + 1);
+        }
+        res.json({
+          total: items.length,
+          fetchedAt: state.fetchedAt,
+          staleWarning: catalogInfo().staleWarning,
+          tipos: [...tipoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
+          estados: [...estadoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
+        });
+        return;
+      }
+      res.json({
+        total: state.items.length,
+        fetchedAt: state.fetchedAt,
+        staleWarning: catalogInfo().staleWarning,
+        ...state.facets,
+      });
+    }),
+  );
+
+  v1.get(
+    '/catalog/entities',
+    apiKeys.requireApiKey(['catalog:read']),
+    rateLimit('v1-catalog-search', 60, 60, 'búsquedas de catálogo API'),
+    ah(async (req, res) => {
+      const key = req.apiKey!;
+      const tenantId = req.apiTenantId!;
+      const rawSort = firstString(req.query.sort) || 'name';
+      const sort = (['name', 'name_desc', 'cod', 'relevance'].includes(rawSort) ? rawSort : 'name') as
+        | 'name'
+        | 'name_desc'
+        | 'cod'
+        | 'relevance';
+      const result = await searchCatalog({
+        q: firstString(req.query.q),
+        tipo: firstString(req.query.tipo),
+        estado: firstString(req.query.estado),
+        segmento: firstString(req.query.segmento) === 'comercial' ? 'comercial' : undefined,
+        page: intParam(req.query.page, 1, 1, 100000),
+        pageSize: intParam(req.query.pageSize, 25, 1, 100),
+        sort,
+        rank: firstString(req.query.rank) === 'relevance' || sort === 'relevance',
+      });
+      commerce.consumeCatalogRows(`api:${key.id}`, undefined, result.items.length, false, tenantId);
+      const items = await attachEntityActivity(
+        result.items as unknown as Array<CatalogEntity & { cod_entidad?: string }>,
+      );
+      const viewer = apiViewer(req);
+      res.json({
+        ...result,
+        items: protectContacts(items, viewer),
+        contactPolicy: {
+          protected: true,
+          note: 'Los datos de contacto se muestran solo si la organización ya los desbloqueó; usa POST /api/v1/credits/reveal para revelarlos con créditos.',
+          revealEndpoint: 'POST /api/v1/credits/reveal',
+        },
+      });
+    }),
+  );
+
+  v1.get(
+    '/catalog/entities/:cod/intel',
+    apiKeys.requireApiKey(['catalog:read']),
+    rateLimit('v1-catalog-intel', 30, 60, 'inteligencia de entidades API'),
+    ah(async (req, res) => {
+      const cod = String(req.params.cod);
+      const meses = intParam(req.query.meses, 12, 1, 36);
+      const data = await buildIntel(cod, meses);
+      if (!data.entity) throw new workspace.HttpError(404, 'Entidad no encontrada en el catálogo.');
+      res.json(protectContacts(data, apiViewer(req)));
+    }),
+  );
+
+  v1.get(
+    '/catalog/entities/:cod',
+    apiKeys.requireApiKey(['catalog:read']),
+    rateLimit('v1-catalog-lookup', 120, 60, 'consultas de entidades API'),
+    ah(async (req, res) => {
+      const cod = String(req.params.cod);
+      const [entity] = await lookupCodes([cod]);
+      if (!entity) throw new workspace.HttpError(404, 'Entidad no encontrada en el catálogo.');
+      const [item] = await attachEntityActivity([entity as unknown as CatalogEntity & { cod_entidad?: string }]);
+      res.json({ entity: protectContacts(item, apiViewer(req)) });
+    }),
+  );
+
+  v1.get(
+    '/credits',
+    apiKeys.requireApiKey(['credits:read']),
+    rateLimit('v1-credits', 60, 60, 'consulta de créditos API'),
+    (req, res) => {
+      const tenant = tenants.getTenant(req.apiTenantId!)!;
+      const wallet = commerce.getWalletSummary(`api:${req.apiKey!.id}`, undefined, req.apiTenantId!);
+      res.json({ organization: { id: tenant.id, name: tenant.name, slug: tenant.slug }, ...wallet });
+    },
+  );
+
+  v1.post(
+    '/credits/reveal',
+    apiKeys.requireApiKey(['contacts:reveal']),
+    rateLimit('v1-reveal', 10, 60, 'revelaciones de contacto API'),
+    ah(async (req, res) => {
+      const key = req.apiKey!;
+      const tenantId = req.apiTenantId!;
+      const cod = String(req.body?.cod_entidad ?? '').trim();
+      if (!cod) throw new workspace.HttpError(422, 'Indica la entidad cuyos datos quieres revelar.');
+      const fieldRaw = String(req.body?.field ?? 'pack');
+      if (!['pack', 'email', 'telefonos', 'direccion', 'contacto'].includes(fieldRaw)) {
+        throw new workspace.HttpError(422, 'Campo de datos premium inválido.');
+      }
+      const [entity] = await lookupCodes([cod]);
+      if (!entity) throw new workspace.HttpError(404, 'Entidad no encontrada en el catálogo.');
+      const result = commerce.revealContactFields({
+        userId: `api:${key.id}`,
+        roleId: undefined,
+        userName: `API · ${key.name}`,
+        tenantId,
+        codEntidad: cod,
+        request: fieldRaw as commerce.RevealRequest,
+        entityType: entity.tipo,
+        contact: {
+          email: entity.email,
+          telefonos: entity.telefonos,
+          direccion: entity.direccion,
+          contacto: entity.contacto,
+        },
+      });
+      if (result.charged > 0) {
+        auth.recordAudit(
+          apiActor(req),
+          'api_key.reveal',
+          `API «${key.name}» · Entidad #${cod} · ${result.newly_unlocked.length} campo(s) revelado(s) por ${result.charged} crédito(s)`,
+        );
+      }
+      res.json(result);
+    }),
+  );
+
+  v1.get(
+    '/rates/bcv',
+    apiKeys.requireApiKey(['rates:read']),
+    rateLimit('v1-rates', 60, 60, 'tasas BCV API'),
+    ah(async (_req, res) => {
+      res.json(await rates.getBcvRates(false));
+    }),
+  );
+
+  v1.get(
+    '/erp/status',
+    apiKeys.requireApiKey(['erp:read']),
+    rateLimit('v1-erp-status', 60, 60, 'estado ERP API'),
+    (req, res) => {
+      const tenantId = req.apiTenantId!;
+      res.json({ ...erp.getStatus(tenantId), connections: erp.listConnections(tenantId) });
+    },
+  );
+
+  v1.get(
+    '/erp/snapshot',
+    apiKeys.requireApiKey(['erp:read']),
+    rateLimit('v1-erp-snapshot', 30, 60, 'snapshot ERP API'),
+    (req, res) => {
+      const tenantId = req.apiTenantId!;
+      const snapshot = erp.getSnapshot(tenantId);
+      res.json({ counts: erp.snapshotCounts(snapshot, tenantId), snapshot });
+    },
+  );
+
+  v1.get(
+    '/erp/dashboard',
+    apiKeys.requireApiKey(['erp:read']),
+    rateLimit('v1-erp-dashboard', 30, 60, 'tablero ERP API'),
+    (req, res) => {
+      const tenantId = req.apiTenantId!;
+      const today = erp.caracasToday();
+      const toRaw = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : today;
+      const fromRaw =
+        typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : shiftFieldDay(today, -29);
+      const validDay = (value: string, label: string): string => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(`${value}T00:00:00Z`))) {
+          throw new workspace.HttpError(422, `${label}: fecha inválida (AAAA-MM-DD).`);
+        }
+        return value;
+      };
+      const to = validDay(toRaw, 'Hasta');
+      const from = validDay(fromRaw, 'Desde');
+      if (from > to) throw new workspace.HttpError(422, 'El rango de fechas es inválido.');
+      const rangeDays = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
+      if (rangeDays > 180) throw new workspace.HttpError(422, 'El rango máximo del tablero es de 180 días.');
+      const snapshot = erp.getSnapshot(tenantId);
+      res.json(erp.buildErpDashboard(snapshot, from, to, tenantId));
+    },
+  );
+
+  v1.post(
+    '/erp/snapshot',
+    apiKeys.requireApiKey(['erp:write']),
+    rateLimit('v1-erp-push', 30, 60, 'sincronizaciones ERP API'),
+    ah(async (req, res) => {
+      const tenantId = req.apiTenantId!;
+      const result = erp.ingestSnapshot(req.body, 'api-push', tenantId);
+      auth.recordAudit(
+        apiActor(req),
+        'api_key.erp_sync',
+        `Snapshot ERP ${result.version} vía API «${req.apiKey!.name}»: ${result.counts.cuentas} cuentas, ${result.counts.pedidos} pedidos, ${result.counts.inventario} lotes`,
+      );
+      res.json({ ok: true, ...result });
+    }),
+  );
+
+  v1.use((_req, res) => {
+    res.status(404).json({ error: 'Ruta de API no encontrada. Consulta GET /api/v1/me y la documentación de Updata.', code: 'NOT_FOUND' });
+  });
+
+  router.use('/v1', v1);
 
   // A partir de aquí todas las rutas requieren sesión activa.
   router.use(auth.requireAuth);
@@ -932,6 +1227,77 @@ export function createApiRouter(): Router {
   });
   router.get('/admin/audit', canViewAudit, (_req, res) => {
     res.json({ items: auth.listAudit() });
+  });
+
+  /* --------------------- Claves de API pública -------------------- */
+
+  const canViewApiKeys = auth.requireAnyPermission(['admin.integrations.view', 'admin.integrations.manage']);
+  const canManageApiKeys = auth.requirePermission('admin.integrations.manage');
+
+  router.get('/admin/api-keys', canViewApiKeys, (req, res) => {
+    const tenantId = selectedTenantId(req);
+    const tenant = tenants.getTenant(tenantId);
+    res.json({
+      keys: apiKeys.listApiKeys(tenantId),
+      scopes: apiKeys.API_SCOPES,
+      tenant,
+      tenants: req.user!.roleId === 'superadmin' ? tenants.listTenants() : undefined,
+      baseUrl: '/api/v1',
+    });
+  });
+
+  router.post('/admin/api-keys', canManageApiKeys, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const created = apiKeys.createApiKey(
+      tenantId,
+      { name: body.name, scopes: body.scopes, expiresAt: body.expiresAt },
+      { id: req.user!.id, name: req.user!.name },
+    );
+    auth.recordAudit(
+      req.user!,
+      'api_key.create',
+      `Clave de API «${created.record.name}» creada (${created.record.preview}) con ${created.record.scopes.length} permiso(s)`,
+    );
+    res.status(201).json({ key: created.key, record: created.record });
+  });
+
+  router.patch('/admin/api-keys/:id', canManageApiKeys, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const record = apiKeys.updateApiKey(tenantId, String(req.params.id), {
+      name: body.name,
+      scopes: body.scopes,
+      active: body.active,
+      expiresAt: body.expiresAt,
+    });
+    auth.recordAudit(
+      req.user!,
+      'api_key.update',
+      `Clave de API «${record.name}» actualizada (${record.active ? 'activa' : 'revocada'}, ${record.scopes.length} permiso(s))`,
+    );
+    res.json({ record });
+  });
+
+  router.post('/admin/api-keys/:id/rotate', canManageApiKeys, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const rotated = apiKeys.rotateApiKey(tenantId, String(req.params.id), {
+      id: req.user!.id,
+      name: req.user!.name,
+    });
+    auth.recordAudit(
+      req.user!,
+      'api_key.rotate',
+      `Clave de API «${rotated.record.name}» rotada (${rotated.record.preview})`,
+    );
+    res.json({ key: rotated.key, record: rotated.record });
+  });
+
+  router.delete('/admin/api-keys/:id', canManageApiKeys, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    apiKeys.deleteApiKey(tenantId, String(req.params.id));
+    auth.recordAudit(req.user!, 'api_key.delete', `Clave de API eliminada (${String(req.params.id)})`);
+    res.json({ ok: true });
   });
 
   /* --------------------- Créditos y datos premium ------------------ */

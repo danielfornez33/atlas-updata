@@ -14,6 +14,8 @@ import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { cn } from '../lib/format';
 import { UpdataLogo } from './UpdataLogo';
+import { PwaInstallButton } from './PwaInstall';
+import { ThemeToggle } from './ThemeToggle';
 
 export function Sidebar({
   mobileOpen,
@@ -26,7 +28,7 @@ export function Sidebar({
   collapsed: boolean;
   onToggleCollapse: () => void;
 }) {
-  const { workspace, crmSummary, bcvRates, bcvRatesLoading, bcvRatesError, refreshBcvRates } = useApp();
+  const { workspace, crmSummary, bcvRates, bcvRatesLoading, bcvRatesError, refreshBcvRates, toast } = useApp();
   const { can } = useAuth();
   const location = useLocation();
 
@@ -77,8 +79,8 @@ export function Sidebar({
       id="primary-sidebar"
       aria-label="Navegación principal"
       className={cn(
-        'fixed inset-y-0 left-0 z-50 flex shrink-0 flex-col border-r border-line bg-abyss-900/80 backdrop-blur-xl transition-[width,transform] duration-200 lg:static lg:translate-x-0',
-        collapsed ? 'w-[240px] lg:w-[72px]' : 'w-[240px]',
+        'fixed inset-y-0 left-0 z-50 flex shrink-0 flex-col border-r border-line bg-abyss-900/95 pt-[env(safe-area-inset-top)] backdrop-blur-xl transition-[width,transform] duration-200 lg:static lg:translate-x-0 lg:bg-abyss-900/80 lg:pt-0',
+        collapsed ? 'w-[282px] max-w-[86vw] lg:w-[72px]' : 'w-[282px] max-w-[86vw] lg:w-[240px]',
         mobileOpen ? 'translate-x-0' : '-translate-x-full',
       )}
     >
@@ -98,7 +100,7 @@ export function Sidebar({
         <Link to="/" className="flex min-w-0 items-center gap-2.5" onClick={onClose} title="Updata · Ir al inicio">
           <UpdataLogo collapsed={collapsed} size="sm" />
         </Link>
-        <button type="button" className="btn btn-xs btn-ghost ml-auto !px-1.5 lg:hidden" onClick={onClose} aria-label="Cerrar menú">
+        <button type="button" className="btn btn-sm btn-ghost ml-auto !px-2.5 lg:hidden" onClick={onClose} aria-label="Cerrar menú">
           <X className="h-4 w-4" />
         </button>
       </div>
@@ -222,7 +224,7 @@ export function Sidebar({
                     title={collapsed ? item.label : undefined}
                     className={({ isActive }) =>
                       cn(
-                        'group relative flex items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] font-medium transition-colors',
+                        'group relative flex items-center gap-2.5 rounded-md px-2.5 py-2.5 text-[13px] font-medium transition-colors lg:py-2',
                         collapsed && 'lg:justify-center lg:px-0',
                         isActive
                           ? 'bg-signal/10 text-mist-50'
@@ -261,8 +263,13 @@ export function Sidebar({
         ))}
       </nav>
 
-      <div className="border-t border-line p-3">
-        <div className={cn('rounded-lg border border-line bg-abyss-800/70 p-3', collapsed && 'lg:hidden')}>
+      <div className="border-t border-line p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] lg:pb-3">
+        <div className="mb-2.5 flex items-center justify-between gap-2 lg:hidden">
+          <span className="text-[11px] font-medium text-mist-500">Tema de la interfaz</span>
+          <ThemeToggle />
+        </div>
+        <PwaInstallButton onNotice={toast} />
+        <div className={cn('mt-2.5 rounded-lg border border-line bg-abyss-800/70 p-3', collapsed && 'lg:hidden')}>
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-mist-400">
               <Landmark className="h-3.5 w-3.5 text-signal" />

@@ -14,6 +14,7 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Webhook,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -24,6 +25,7 @@ import { cn, errorMessage, fmtDate, timeAgo } from '../lib/format';
 import type { AdminUser, AuditEntry, PermissionDef, RoleDef, RolesResponse } from '../lib/types';
 import { AdminCredits } from '../components/AdminCredits';
 import { AdminIntegrations } from '../components/AdminIntegrations';
+import { AdminApi } from '../components/AdminApi';
 import {
   Badge,
   EmptyState,
@@ -35,7 +37,7 @@ import {
   StatCard,
 } from '../components/ui';
 
-type AdminTab = 'users' | 'roles' | 'audit' | 'credits' | 'integrations';
+type AdminTab = 'users' | 'roles' | 'audit' | 'credits' | 'integrations' | 'api';
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -88,6 +90,12 @@ const AUDIT_LABELS: Record<string, string> = {
   'integration.connector_sync': 'Sincronización de conector ERP',
   'integration.connector_sync_error': 'Error de conector ERP',
   'tenant.create': 'Organización creada',
+  'api_key.create': 'Clave de API creada',
+  'api_key.update': 'Clave de API actualizada',
+  'api_key.rotate': 'Clave de API rotada',
+  'api_key.delete': 'Clave de API eliminada',
+  'api_key.reveal': 'Contacto revelado vía API',
+  'api_key.erp_sync': 'Snapshot ERP enviado vía API',
 };
 
 function auditTone(action: string): string {
@@ -118,6 +126,8 @@ export default function AdminPage() {
   const canManageBilling = can('admin.billing.manage');
   const canViewIntegrations = can(['admin.integrations.view', 'admin.integrations.manage']);
   const canManageIntegrations = can('admin.integrations.manage');
+  const canViewApiKeys = can(['admin.integrations.view', 'admin.integrations.manage']);
+  const canManageApiKeys = can('admin.integrations.manage');
   const [searchParams] = useSearchParams();
 
   const tabs = useMemo(() => {
@@ -127,12 +137,13 @@ export default function AdminPage() {
     if (canAudit) list.push({ id: 'audit', label: 'Actividad', icon: Activity });
     if (canViewBilling) list.push({ id: 'credits', label: 'Créditos y planes', icon: Coins });
     if (canViewIntegrations) list.push({ id: 'integrations', label: 'Integraciones ERP', icon: Plug });
+    if (canViewApiKeys) list.push({ id: 'api', label: 'API para apps', icon: Webhook });
     return list;
-  }, [canUsers, canViewRoles, canAudit, canViewBilling, canViewIntegrations]);
+  }, [canUsers, canViewRoles, canAudit, canViewBilling, canViewIntegrations, canViewApiKeys]);
 
   const initialTab = (() => {
     const value = searchParams.get('tab');
-    return value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'integrations' ? (value as AdminTab) : null;
+    return value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
   })();
   const [tabChoice, setTabChoice] = useState<AdminTab | null>(initialTab);
   const activeTab: AdminTab = tabChoice && tabs.some((t) => t.id === tabChoice) ? tabChoice : (tabs[0]?.id ?? 'audit');
@@ -300,6 +311,7 @@ export default function AdminPage() {
 
       {activeTab === 'credits' && <AdminCredits canManage={canManageBilling} toast={toast} />}
       {activeTab === 'integrations' && <AdminIntegrations canManage={canManageIntegrations} toast={toast} />}
+      {activeTab === 'api' && <AdminApi canManage={canManageApiKeys} toast={toast} />}
 
       {editorOpen && rolesData && (
         <UserEditorModal

@@ -231,6 +231,14 @@ body,
   height: 100%;
 }
 
+#root {
+  height: 100dvh;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
 body {
   margin: 0;
   background-color: var(--surface-canvas);
@@ -240,6 +248,15 @@ body {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   overflow: hidden;
+  overscroll-behavior: none;
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  -webkit-tap-highlight-color: transparent;
 }
 
 ::selection {
@@ -578,6 +595,56 @@ body {
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
+  }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Teléfonos: app táctil, inputs sin zoom iOS y tablas desplazables    */
+/* ------------------------------------------------------------------ */
+
+@media (max-width: 767px) {
+  .panel {
+    border-radius: 10px;
+  }
+
+  .panel-header {
+    flex-wrap: wrap;
+    padding: 12px 13px;
+    gap: 8px;
+  }
+
+  .input,
+  select.input,
+  textarea.input {
+    font-size: 16px !important;
+    min-height: 42px;
+  }
+
+  textarea.input {
+    min-height: 92px;
+  }
+
+  .btn {
+    min-height: 38px;
+  }
+
+  .btn-xs {
+    min-height: 32px;
+    padding: 4px 9px;
+  }
+
+  .btn-sm {
+    min-height: 36px;
+    padding: 5px 11px;
+  }
+
+  .table-shell {
+    min-width: 540px;
+  }
+
+  .overflow-x-auto {
+    -webkit-overflow-scrolling: touch;
   }
 }
 

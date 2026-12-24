@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
+import { MobileNav } from './MobileNav';
 import { TickerBar } from './TickerBar';
 import { CompareTray } from './CompareTray';
 import { Toasts } from './Toasts';
@@ -14,6 +15,7 @@ const SIDEBAR_KEY = 'atlas:sidebar-collapsed';
 export function AppShell() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_KEY) === '1';
@@ -79,13 +81,24 @@ export function AppShell() {
   useEffect(() => {
     setMobileOpen(false);
     mainRef.current?.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-  }, [location.pathname]);
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    const goOnline = () => setOnline(true);
+    const goOffline = () => setOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
+    return () => {
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
+    };
+  }, []);
 
   return (
     <div className="app-canvas flex h-full overflow-hidden">
       {mobileOpen && (
         <div
-          className="dialog-overlay fixed inset-0 z-40 backdrop-blur-sm lg:hidden"
+          className="dialog-overlay fixed inset-0 z-[45] backdrop-blur-sm lg:hidden"
           onClick={() => setMobileOpen(false)}
           aria-hidden="true"
         />
@@ -98,13 +111,20 @@ export function AppShell() {
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar onMenu={() => setMobileOpen(true)} onOpenPalette={() => setPaletteOpen(true)} />
+        {!online && (
+          <div role="status" className="flex shrink-0 items-center justify-center gap-2 border-b border-amber/30 bg-amber/[0.08] px-3 py-1.5 text-[11px] font-medium text-amber-200">
+            <span className="h-1.5 w-1.5 rounded-full bg-amber" />
+            Sin conexión · usando datos en caché del dispositivo
+          </div>
+        )}
         <TickerBar />
-        <main ref={mainRef} className="relative flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-[1640px] px-4 pb-28 pt-5 lg:px-6 lg:pt-6">
+        <main ref={mainRef} className="relative flex-1 overflow-y-auto overscroll-contain">
+          <div className="mx-auto w-full max-w-[1640px] px-3 pb-[calc(6.25rem+env(safe-area-inset-bottom))] pt-4 sm:px-4 sm:pb-28 sm:pt-5 lg:px-6 lg:pb-10 lg:pt-6">
             <Outlet />
           </div>
         </main>
       </div>
+      <MobileNav onMore={() => setMobileOpen(true)} menuOpen={mobileOpen} />
       {can('compare.view') && <CompareTray />}
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
       <AddToListModal />

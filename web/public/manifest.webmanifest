@@ -1,13 +1,14 @@
 {
-  "name": "Updata · Ruta de campo",
+  "id": "/",
+  "name": "Updata · Inteligencia comercial",
   "short_name": "Updata",
-  "description": "Updata · Datos, análisis y asesoría. Operación comercial de campo offline: cartera, rutero, visitas con geocerca, cobranza multimoneda, crédito e inventario.",
+  "description": "Updata · Inteligencia comercial farmacéutica, CRM, ruta de campo offline y gestión de droguerías. Datos, análisis y asesoría en tu teléfono.",
   "lang": "es",
   "dir": "ltr",
-  "start_url": "/campo",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait-primary",
+  "display_override": ["standalone", "minimal-ui"],
   "background_color": "#f4f4f1",
   "theme_color": "#4ce829",
   "categories": ["business", "productivity"],
@@ -17,8 +18,9 @@
     { "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
   "shortcuts": [
-    { "name": "Rutero de hoy", "url": "/campo?tab=rutero", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
-    { "name": "Cobranza", "url": "/campo?tab=cobranza", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
-    { "name": "Prospectos", "url": "/campo?tab=prospectos", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] }
+    { "name": "Terminal de mercado", "url": "/", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Directorio de empresas", "url": "/empresas", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Mi día", "url": "/crm?tab=agenda", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Rutero de hoy", "url": "/campo?tab=rutero", "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }] }
   ]
 }

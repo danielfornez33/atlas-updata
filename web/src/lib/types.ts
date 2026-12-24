@@ -1432,6 +1432,43 @@ export interface Tenant {
   updatedAt: string;
 }
 
+export type ApiScope =
+  | 'catalog:read'
+  | 'contacts:reveal'
+  | 'credits:read'
+  | 'erp:read'
+  | 'erp:write'
+  | 'rates:read';
+
+export interface ApiScopeDef {
+  key: ApiScope;
+  label: string;
+  description: string;
+}
+
+export interface ApiKeyRecord {
+  id: string;
+  tenantId: string;
+  name: string;
+  scopes: ApiScope[];
+  active: boolean;
+  prefix: string;
+  preview: string;
+  createdAt: string;
+  createdBy: string;
+  createdByName: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+}
+
+export interface ApiKeysResponse {
+  keys: ApiKeyRecord[];
+  scopes: ApiScopeDef[];
+  tenant: Tenant | null;
+  tenants?: Tenant[];
+  baseUrl: string;
+}
+
 export type ConnectorId = 'odoo' | 'woocommerce' | 'magento' | 'erpnext' | 'dolibarr' | 'sapb1' | 'sap_s4';
 
 export interface ConnectorFieldDef {

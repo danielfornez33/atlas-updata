@@ -34,8 +34,8 @@ export function CompareTray() {
   if (!compare.length) return null;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-4">
-      <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-line-strong bg-abyss-850/95 p-2 pl-3 shadow-[var(--shadow-flyout)] backdrop-blur">
+    <div className="pointer-events-none fixed inset-x-0 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-30 flex justify-center px-3 lg:bottom-4 lg:z-40 lg:px-4">
+      <div className="pointer-events-auto flex max-h-[38dvh] max-w-full flex-wrap items-center gap-2 overflow-y-auto rounded-lg border border-line-strong bg-abyss-850/95 p-2 pl-3 shadow-[var(--shadow-flyout)] backdrop-blur">
         <div className="mr-1 flex items-center gap-2">
           <GitCompareArrows className="h-4 w-4 text-signal" />
           <span className="label label-bright">Comparar</span>

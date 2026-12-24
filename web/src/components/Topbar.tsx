@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Menu, RefreshCw, Search, Sun } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { cn, timeAgo } from '../lib/format';
 import { ThemeToggle } from './ThemeToggle';
+import { UpdataMark } from './UpdataLogo';
 import { CreditsMenu } from './CreditsMenu';
 import { UserMenu } from './UserMenu';
 
@@ -33,15 +34,20 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
   };
 
   return (
-    <header className="relative z-40 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-abyss-900/75 px-3 backdrop-blur-xl lg:px-6">
-      <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        <button type="button" className="btn btn-sm btn-ghost px-2 lg:hidden" onClick={onMenu} aria-label="Abrir menú">
+    <header className="relative z-40 flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-line bg-abyss-900/75 px-2.5 pt-[env(safe-area-inset-top)] backdrop-blur-xl sm:gap-3 sm:px-3 lg:px-6">
+      <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
+        <button type="button" className="btn btn-sm btn-ghost !min-h-9 !px-2 lg:hidden" onClick={onMenu} aria-label="Abrir menú">
           <Menu className="h-4 w-4" />
         </button>
+        <Link to="/" className="flex min-w-0 items-center gap-1.5 sm:hidden" title="Updata · Ir al inicio">
+          <UpdataMark className="h-5 w-auto" />
+          <span className="text-[15px] font-extrabold tracking-[-0.03em] text-mist-50">Updata</span>
+        </Link>
         <button
           type="button"
           onClick={onOpenPalette}
-          className="group flex h-8 w-full max-w-md items-center gap-2.5 rounded-[4px] border border-line-strong bg-abyss-800/80 px-3 text-left text-[12.5px] text-mist-500 transition-colors hover:border-line-bright hover:bg-abyss-800 hover:text-mist-300"
+          aria-label="Buscar empresas, envíos y páginas"
+          className="group hidden h-8 w-full max-w-md items-center gap-2.5 rounded-[4px] border border-line-strong bg-abyss-800/80 px-3 text-left text-[12.5px] text-mist-500 transition-colors hover:border-line-bright hover:bg-abyss-800 hover:text-mist-300 sm:flex"
         >
           <Search className="h-3.5 w-3.5 shrink-0 text-mist-500 group-hover:text-signal" />
           <span className="flex-1 truncate">Buscar empresas, envíos, páginas…</span>
@@ -51,7 +57,7 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
         </button>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2.5">
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
         <div className="hidden items-center gap-2 2xl:flex">
           {ticker ? (
             <>
@@ -67,6 +73,14 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
             </>
           )}
         </div>
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          aria-label="Buscar"
+          className="btn btn-sm btn-ghost !min-h-9 !px-2 sm:hidden"
+        >
+          <Search className="h-4 w-4" />
+        </button>
         {canCrm && (
           <button
             type="button"
@@ -75,7 +89,7 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
             aria-label={`Mi día: ${pending === 0 ? 'sin tareas pendientes' : `${pending} pendientes${overdue > 0 ? `, ${overdue} atrasadas` : ''}`}`}
             aria-current={isMiDia ? 'page' : undefined}
             className={cn(
-              'flex h-8 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-semibold transition-colors',
+              'hidden h-8 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-semibold transition-colors sm:flex',
               isMiDia
                 ? 'border-signal/50 bg-signal/10 text-signal-bright'
                 : 'border-line bg-abyss-800/70 text-mist-100 hover:border-line-bright hover:bg-abyss-750',
@@ -96,10 +110,12 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
           </button>
         )}
         <CreditsMenu />
-        <ThemeToggle />
+        <div className="hidden sm:block">
+          <ThemeToggle />
+        </div>
         <button
           type="button"
-          className="btn btn-xs btn-ghost !px-1.5"
+          className="btn btn-xs btn-ghost hidden !px-1.5 sm:inline-flex"
           onClick={() => void handleRefresh()}
           disabled={refreshing}
           title="Refrescar indicadores de mercado"

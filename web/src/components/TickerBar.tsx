@@ -8,7 +8,7 @@ export function TickerBar() {
 
   if (!ticker) {
     return (
-      <div className="flex h-9 shrink-0 items-center gap-3 overflow-hidden border-b border-line bg-abyss-925/80 px-4 backdrop-blur-md">
+      <div className="hidden h-9 shrink-0 items-center gap-3 overflow-hidden border-b border-line bg-abyss-925/80 px-4 backdrop-blur-md sm:flex">
         <span className="text-[11.5px] font-semibold text-signal">Mercado</span>
         <span className="text-[11.5px] text-mist-500">
           {tickerError ? `Sin datos de mercado: ${tickerError}` : 'Cargando indicadores de mercado…'}
@@ -67,7 +67,7 @@ export function TickerBar() {
   const loop = [...cells, ...cells];
 
   return (
-    <div className="relative flex h-9 shrink-0 items-center overflow-hidden border-b border-line bg-abyss-925/80 backdrop-blur-md">
+    <div className="relative hidden h-9 shrink-0 items-center overflow-hidden border-b border-line bg-abyss-925/80 backdrop-blur-md sm:flex">
       <div className="z-10 flex h-full shrink-0 items-center gap-2 border-r border-line bg-abyss-900/80 px-3.5">
         <span className="live-dot h-1.5 w-1.5 rounded-full bg-pos" />
         <span className="text-[11.5px] font-semibold text-mist-100">Ticker de mercado</span>

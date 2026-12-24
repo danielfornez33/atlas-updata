@@ -1,6 +1,15 @@
-/* Updata · Service Worker del módulo de campo (PWA offline-first) */
-const CACHE = 'updata-shell-v4';
-const CORE = ['/', '/index.html', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
+/* Updata · Service Worker de la PWA (shell instalable + operación offline) */
+const CACHE = 'updata-shell-v5';
+const CORE = [
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon-maskable-512.png',
+  '/favicon.svg',
+  '/updata-mark.svg',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

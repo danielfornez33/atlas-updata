@@ -11,7 +11,7 @@ const KIND_META: Record<ToastKind, { icon: typeof Info; className: string }> = {
 export function Toasts() {
   const { toasts, dismissToast } = useApp();
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-[70] flex w-[min(360px,calc(100vw-2rem))] flex-col gap-2">
+    <div className="pointer-events-none fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-3 z-[70] flex w-[min(360px,calc(100vw-1.5rem))] flex-col gap-2 lg:bottom-4 lg:right-4 lg:w-[min(360px,calc(100vw-2rem))]">
       {toasts.map((toast) => {
         const meta = KIND_META[toast.kind];
         const Icon = meta.icon;

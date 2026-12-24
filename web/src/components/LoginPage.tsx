@@ -75,14 +75,14 @@ export function LoginPage() {
   };
 
   return (
-    <div className="app-canvas h-full overflow-y-auto">
-      <div className="mx-auto flex min-h-full w-full max-w-[1240px] flex-col px-5 py-5 lg:px-8">
+    <div className="app-canvas h-full overflow-y-auto pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]">
+      <div className="mx-auto flex min-h-full w-full max-w-[1240px] flex-col px-4 py-4 sm:px-5 sm:py-5 lg:px-8">
         <header className="flex items-center justify-between gap-3">
           <UpdataLogo size="md" className="min-w-0" />
           <ThemeToggle />
         </header>
 
-        <div className="grid flex-1 items-center gap-8 py-8 lg:grid-cols-[minmax(0,1fr)_440px] lg:py-10">
+        <div className="grid flex-1 items-center gap-5 py-5 sm:gap-8 sm:py-8 lg:grid-cols-[minmax(0,1fr)_440px] lg:py-10">
           {/* Presentación */}
           <section className="hidden lg:block">
             <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-line bg-abyss-800/70 px-3 py-1 text-[11.5px] font-medium text-mist-400">
@@ -119,7 +119,7 @@ export function LoginPage() {
           </section>
 
           {/* Formulario */}
-          <section className="panel w-full p-5 sm:p-6">
+          <section className="panel w-full p-4 sm:p-6">
             <div className="mb-5">
               <div className="text-[11.5px] font-semibold text-signal">Acceso corporativo</div>
               <h2 className="mt-1 text-[22px] font-semibold tracking-[-0.01em] text-mist-50">Inicia sesión</h2>

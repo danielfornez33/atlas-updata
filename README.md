@@ -53,6 +53,12 @@ Extras transversales:
   `Alt+M` para abrir Mi día desde cualquier pantalla. El sidebar muestra las **tasas oficiales BCV** (Dólar USD y Euro) con actualización automática y caché local; el estado de la fuente de datos sigue disponible en «Datos & cobertura».
 - **SaaS multiusuario**: inicio de sesión obligatorio, sesiones con cookie `HttpOnly`, roles y permisos granulares por
   módulo/función, overrides individuales, redacción de datos de contacto sin permiso y auditoría de accesos y cambios.
+- **App de teléfono instalable (PWA)**: manifiesto general de Updata con `start_url: /`, modo `standalone`, atajos a
+  Terminal/Directorio/Mi día/Rutero, service worker `updata-shell-v5`, botón **Instalar app en tu teléfono** (con guía para
+  iPhone/iPad), barra de navegación inferior en móvil (Inicio, Directorio, Mi día, Ruta y Más), drawer táctil, safe areas
+  (`viewport-fit=cover` y `env(safe-area-inset-*)`), aviso de modo sin conexión, inputs sin zoom en iOS y tablas desplazables.
+- **API pública v1 para otras aplicaciones**: claves por organización (`upd_live_…`) con permisos granulares, hash SHA-256,
+  rate limit por clave, cartera de contactos protegida por créditos y endpoints REST JSON documentados en Administración → API para apps.
 
 ---
 
@@ -61,6 +67,7 @@ Extras transversales:
 ```text
 atlas-updata/
 ├─ server/                  BFF Express + TypeScript (tsx)
+│  ├─ src/apiKeys.ts        API pública v1: claves por organización, scopes, hash SHA-256 y rate limit
 │  ├─ src/source.ts         Cliente HTTP, caché TTL con deduplicación, reintentos y concurrencia
 │  ├─ src/catalog.ts        Sincronización y búsqueda del catálogo (32.882 entidades)
 │  ├─ src/localize.ts       Capa de vocabulario neutro (claves y textos)
@@ -174,8 +181,8 @@ pertenecen a la organización inicial **Droguería Vitalclinic** (`tnt_default`)
 ($49/mes, 250 créditos compartidos y hasta 8 vendedores); los vendedores no pagan ni tienen plan individual. Para restablecer
 el estado inicial de usuarios, roles, créditos, CRM, campo, organizaciones, integración ERP y auditoría: detén el servidor,
 elimina `server/data/auth.json`, `server/data/commerce.json`, `server/data/crm.json`, `server/data/field.json`,
-`server/data/erp.json`, `server/data/tenants.json` y `server/data/.integration-secret` (junto con la carpeta
-`server/data/uploads/`), y vuelve a iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
+`server/data/erp.json`, `server/data/tenants.json`, `server/data/api_keys.json` y `server/data/.integration-secret`
+(junto con la carpeta `server/data/uploads/`), y vuelve a iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
 su usuario, las listas compartidas, sus rutas y sus visitas. El snapshot ERP de demostración se regenera automáticamente al
 primer acceso.
 
@@ -466,6 +473,65 @@ Revision` y `Medicina Veterinaria`.
 - **API**: `GET /api/visitadores/ranking` y `GET /api/visitadores/:cod` (rate limit 60–120/min, permiso
   `opportunities.view`).
 
+## App de teléfono (PWA) y API pública v1
+
+### Instalación y experiencia móvil
+
+- **PWA general**: `web/public/manifest.webmanifest` usa `start_url: /`, `display: standalone`, iconos 192/512/maskable y
+  atajos de aplicación (Terminal, Directorio, Mi día y Rutero). El service worker `web/public/sw.js` (`updata-shell-v5`)
+  cachea el shell y los recursos estáticos; las llamadas `/api/*` siempre van por red (el módulo de campo mantiene su cola
+  cifrada en IndexedDB).
+- **Instalación**: en Chrome/Edge/Android aparece el botón **Instalar app en tu teléfono** en el menú lateral cuando el
+  navegador emite `beforeinstallprompt`; en iPhone/iPad el mismo botón muestra la guía *Safari → Compartir → Añadir a
+  pantalla de inicio*. En modo instalado la app se abre a pantalla completa y respeta las safe areas del dispositivo.
+- **Navegación móvil**: barra inferior fija (`Inicio`, `Directorio`, `Mi día`, `Ruta`, `Más`) con badges de tareas
+  pendientes; `Más` abre el drawer lateral con todas las secciones, tasas BCV, selector de tema e instalación.
+- **Ajustes táctiles**: `viewport-fit=cover`, inputs de 16 px en móvil para evitar el zoom de iOS, botones con área táctil
+  mínima, overscroll desactivado, aviso de sin conexión, toasts y bandeja de comparación por encima de la barra inferior.
+- **Login móvil**: la pantalla de acceso se adapta a una columna, con cuentas demo y selector de tema accesibles.
+
+### API pública v1 (`/api/v1`)
+
+Pensada para que aplicaciones móviles, integradores, Power BI/hojas de cálculo u otros sistemas consuman Updata sin usar la
+sesión web. Las claves se gestionan en **Administración → API para apps** (permisos `admin.integrations.view/manage`), se
+muestran completas una única vez y se guardan solo como hash SHA-256 en `server/data/api_keys.json`.
+
+- **Autenticación**: `Authorization: Bearer upd_live_…` o `x-api-key: upd_live_…`. Cada clave pertenece a una organización
+  (tenant) y solo permite los scopes concedidos. Límite por clave: 180 req/min base, con límites específicos por endpoint
+  (por ejemplo 10 revelaciones/min y 30 envíos ERP/min). Errores JSON con `code` (`INVALID_API_KEY`, `INSUFFICIENT_SCOPE`, `RATE_LIMITED`, etc.).
+- **Scopes**: `catalog:read`, `contacts:reveal`, `credits:read`, `erp:read`, `erp:write`, `rates:read`.
+- **Datos de contacto protegidos**: `/catalog/entities` y las fichas devuelven los campos de contacto solo si la
+  organización ya los desbloqueó; el resto queda en `null` con `locked_fields`. Para revelarlos se usa `POST /credits/reveal`,
+  que consume créditos de la bolsa compartida de la organización y queda auditado (`api_key.reveal`).
+
+| Método | Ruta | Scope | Descripción |
+|---|---|---|---|
+| `GET` | `/api/v1/me` | — | Clave (sin secreto), organización y versión de API. |
+| `GET` | `/api/v1/catalog/facets` | `catalog:read` | Facetas de tipos/estados (`segmento=comercial` opcional). |
+| `GET` | `/api/v1/catalog/entities` | `catalog:read` | Búsqueda paginada (`q`, `tipo`, `estado`, `segmento`, `page`, `pageSize`, `sort`); consume cuota diaria de catálogo del plan. |
+| `GET` | `/api/v1/catalog/entities/:cod` | `catalog:read` | Ficha de entidad con contactos protegidos. |
+| `GET` | `/api/v1/catalog/entities/:cod/intel` | `catalog:read` | Inteligencia de mercado (`meses=1..36`). |
+| `GET` | `/api/v1/credits` | `credits:read` | Plan, bolsa compartida, límites y movimientos. |
+| `POST` | `/api/v1/credits/reveal` | `contacts:reveal` | Revela un contacto (`{ cod_entidad, field }`), cobrando créditos. |
+| `GET` | `/api/v1/rates/bcv` | `rates:read` | Tasas oficiales BCV (Dólar y Euro). |
+| `GET` | `/api/v1/erp/status` | `erp:read` | Estado del snapshot ERP de la organización y conexiones (sin secretos). |
+| `GET` | `/api/v1/erp/snapshot` | `erp:read` | Snapshot normalizado del ERP. |
+| `GET` | `/api/v1/erp/dashboard` | `erp:read` | Tablero gerencial (`from`, `to`, máximo 180 días). |
+| `POST` | `/api/v1/erp/snapshot` | `erp:write` | Envía/reemplaza el snapshot normalizado del ERP de la organización. |
+
+- **Administración**: `GET/POST /api/admin/api-keys`, `PATCH/DELETE /api/admin/api-keys/:id` y
+  `POST /api/admin/api-keys/:id/rotate`. Las operaciones aceptan `tenantId` para superadmin; las claves de otra organización
+  no se pueden listar, rotar ni eliminar. Acciones auditadas: `api_key.create`, `api_key.update`, `api_key.rotate`,
+  `api_key.delete`, `api_key.reveal`, `api_key.erp_sync`.
+- **Ejemplo**:
+
+```bash
+curl -H "Authorization: Bearer upd_live_…" \
+  "http://localhost:8787/api/v1/catalog/entities?segmento=comercial&page=1&pageSize=10"
+```
+
+---
+
 ## Créditos y datos premium (modelo tipo Apollo)
 
 Los datos de contacto de alto valor se monetizan con un **modelo de droguería con un único pagador**: la droguería paga
@@ -603,6 +669,8 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `GET/POST` | `/api/admin/tenants` | Listar organizaciones (superadmin ve todas) y crear una nueva organización (solo superadmin). |
 | `GET/PATCH` | `/api/admin/credits`, `/api/admin/credits/company`, `/api/admin/credits/costs` | Administración del plan único de la droguería, bolsa compartida de créditos, recargas, ciclo y tarifas (`admin.billing.view/manage`). |
 | `GET` | `/api/rates/bcv` | Tasas oficiales BCV de Dólar (USD) y Euro (EUR) en bolívares, con caché de 15 minutos y respaldo en disco (`server/data/rates.json`). |
+| `GET/POST/PATCH/DELETE` | `/api/admin/api-keys`, `/api/admin/api-keys/:id`, `/api/admin/api-keys/:id/rotate` | Gestión de claves de la API pública v1 por organización (`admin.integrations.view/manage`). |
+| `*` | `/api/v1/*` | API pública v1 autenticada con `Authorization: Bearer upd_live_…` o `x-api-key`, con scopes por clave y datos aislados por organización. |
 | `POST` | `/api/auth/login` | Inicia sesión y crea la cookie de sesión. |
 | `GET` | `/api/auth/me` | Devuelve el usuario autenticado y sus permisos efectivos. |
 | `POST` | `/api/auth/logout` | Cierra la sesión activa. |

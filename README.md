@@ -606,8 +606,9 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
   `redis` (volúmenes persistentes) y scripts `./scripts/backup.sh` / `./scripts/restore.sh`.
 - **PostgreSQL**: define `DATABASE_URL` para activar la persistencia principal (tabla `updata_documents` con una fila JSONB
   por colección). `DB_SAVE_DEBOUNCE_MS` (30 ms por defecto) agrupa escrituras y `DB_POOL_MAX` limita el pool. La conexión se
-  valida al arrancar; si falla, se usan los JSON de `server/data`. Respaldo de la base: `pg_dump "$DATABASE_URL" > updata.sql`
-  y restauración con `psql "$DATABASE_URL" < updata.sql` (además del respaldo de archivos con `./scripts/backup.sh`).
+  valida al arrancar; si falla, se usan los JSON de `server/data`. `./scripts/backup.sh [destino]` respalda los archivos
+  de `server/data` y, si `DATABASE_URL` está configurado, genera también un dump de PostgreSQL con `pg_dump`; para restaurar:
+  `./scripts/restore.sh <archivo.tar.gz> [dump]`. También puedes respaldar manualmente con `pg_dump "$DATABASE_URL" > updata.sql`.
 - **Caché de consultas a la fuente**: cada respuesta de la API de origen se guarda primero en memoria y luego en Redis
   (`REDIS_URL`, claves `updata:source:*` con expiración). Las peticiones concurrentes idénticas se deduplican y los TTLs base
   se ajustan con `CACHE_TTL_MULTIPLIER` (por defecto `2`: estado 2 min, resumen 4 min, overview 10 min, analítica 20 min).

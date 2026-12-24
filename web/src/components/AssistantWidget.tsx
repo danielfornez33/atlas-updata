@@ -160,7 +160,7 @@ export function AssistantWidget() {
         className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-3 z-[44] flex h-12 w-12 items-center justify-center gap-2 rounded-full border border-signal/45 bg-abyss-900/95 text-mist-50 shadow-[var(--shadow-flyout)] backdrop-blur-xl transition-all hover:border-signal hover:bg-abyss-850 active:scale-95 sm:w-auto sm:justify-start sm:px-3.5 lg:bottom-5 lg:right-5"
       >
         <img
-          src="/updata-sidebar-icon.png"
+          src="/updata-icon.png"
           alt=""
           aria-hidden="true"
           draggable={false}

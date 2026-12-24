@@ -78,7 +78,7 @@ export function LoginPage() {
     <div className="app-canvas h-full overflow-y-auto pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]">
       <div className="mx-auto flex min-h-full w-full max-w-[1240px] flex-col px-4 py-4 sm:px-5 sm:py-5 lg:px-8">
         <header className="flex items-center justify-between gap-3">
-          <UpdataLogo size="md" markSrc="/updata-sidebar-icon.png" className="min-w-0" />
+          <UpdataLogo size="md" markSrc="/updata-icon.png" className="min-w-0" />
           <ThemeToggle />
         </header>
 

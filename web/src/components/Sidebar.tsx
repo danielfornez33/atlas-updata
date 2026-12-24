@@ -98,7 +98,7 @@ export function Sidebar({
 
       <div className={cn('flex items-center gap-2.5 px-4 pb-2.5 pt-4', collapsed && 'lg:justify-center lg:px-0')}>
         <Link to="/" className="flex min-w-0 items-center gap-2.5" onClick={onClose} title="Updata · Ir al inicio">
-          <UpdataLogo collapsed={collapsed} size="sm" markSrc="/updata-sidebar-icon.png" />
+          <UpdataLogo collapsed={collapsed} size="sm" markSrc="/updata-icon.png" />
         </Link>
         <button type="button" className="btn btn-sm btn-ghost ml-auto !px-2.5 lg:hidden" onClick={onClose} aria-label="Cerrar menú">
           <X className="h-4 w-4" />

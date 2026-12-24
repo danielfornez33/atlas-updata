@@ -3,7 +3,6 @@ import { useLocation } from 'react-router-dom';
 import {
   AlertTriangle,
   Bot,
-  Coins,
   Lightbulb,
   Loader2,
   RefreshCw,
@@ -23,14 +22,6 @@ interface ChatMessage {
   id: number;
   role: 'user' | 'assistant';
   content: string;
-  meta?: {
-    provider: 'openrouter' | 'local';
-    model: string;
-    usedFallback: boolean;
-    note: string | null;
-    costUsd: number;
-    totalTokens: number;
-  };
 }
 
 const SUGGESTIONS_FULL = [
@@ -45,12 +36,6 @@ const SUGGESTIONS_LIMITED = [
   '¿Cuánto cuesta revelar un contacto?',
   '¿A cuánto está el dólar BCV?',
 ];
-
-function formatUsd(value: number): string {
-  if (!Number.isFinite(value) || value === 0) return '$0';
-  if (value < 0.01) return `$${value.toFixed(5).replace('.', ',')}`;
-  return `$${value.toFixed(4).replace('.', ',')}`;
-}
 
 /**
  * Botón flotante del asistente IA en la esquina inferior derecha del panel.
@@ -142,14 +127,6 @@ export function AssistantWidget() {
           id: nextId.current++,
           role: 'assistant',
           content: res.answer,
-          meta: {
-            provider: res.provider,
-            model: res.model,
-            usedFallback: res.usedFallback,
-            note: res.note,
-            costUsd: res.usage.estimatedCostUsd,
-            totalTokens: res.usage.totalTokens,
-          },
         },
       ]);
       setStatus((prev) => (prev ? { ...prev, usage: res.today } : prev));
@@ -215,7 +192,15 @@ export function AssistantWidget() {
                   status?.provider === 'openrouter' ? 'bg-pos' : 'bg-sky-400',
                 )}
               />
-              <span className="truncate">{status?.modeLabel ?? 'Cargando estado…'}</span>
+              <span className="truncate">
+                {!status
+                  ? 'Cargando estado…'
+                  : status.provider === 'openrouter'
+                    ? 'En línea'
+                    : status.mode === 'openrouter'
+                      ? 'Sin configurar'
+                      : 'Modo local'}
+              </span>
             </div>
           </div>
         </div>
@@ -261,7 +246,7 @@ export function AssistantWidget() {
             <div className="flex items-start gap-2 border-b border-line bg-sky-400/[0.05] px-3.5 py-2 text-[10.5px] leading-snug text-sky-200">
               <Lightbulb className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                Modo local sin costo. Para IA generativa económica agrega <code className="font-mono">OPENROUTER_API_KEY</code> en server/.env.
+                Modo local activo. Para conectar OpenRouter agrega <code className="font-mono">OPENROUTER_API_KEY</code> en server/.env.
               </span>
             </div>
           )}
@@ -299,18 +284,6 @@ export function AssistantWidget() {
                     >
                       {isUser ? message.content : <MarkdownLite text={message.content} />}
                     </div>
-                    {!isUser && message.meta && (
-                      <div className="mt-1 px-1 text-[9.5px] leading-snug text-mist-600">
-                        <span>
-                          {message.meta.provider === 'openrouter'
-                            ? `OpenRouter · ${message.meta.model} · ${message.meta.totalTokens} tokens · ${formatUsd(message.meta.costUsd)}`
-                            : 'Modo local · sin costo'}
-                        </span>
-                        {message.meta.usedFallback && message.meta.note && (
-                          <span className="mt-0.5 block text-amber-300/90">{message.meta.note}</span>
-                        )}
-                      </div>
-                    )}
                   </div>
                 </div>
               );
@@ -375,9 +348,8 @@ export function AssistantWidget() {
               </button>
             </form>
             <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[9.5px] text-mist-600">
-              <span className="inline-flex items-center gap-1">
-                <Coins className="h-2.5 w-2.5" />
-                {status ? `${status.usage.user.requests}/${status.usage.limits.perUser} consultas hoy · ${formatUsd(status.usage.user.estimatedCostUsd)}` : '—'}
+              <span>
+                {status ? `${status.usage.user.requests}/${status.usage.limits.perUser} consultas hoy` : '—'}
               </span>
               <span className={cn(quotaExhausted && 'text-amber-300')}>
                 {quotaExhausted ? 'Se renueva mañana' : remaining <= 5 && status ? `Quedan ${remaining} hoy` : 'Datos protegidos'}

@@ -68,8 +68,13 @@ Extras transversales:
 - **Notificaciones y webhooks**: campana de notificaciones por usuario, eventos de facturación/ERP/API claves y webhooks salientes
   firmados con HMAC-SHA256 (`X-Updata-Signature`), con reintentos y bitácora de entregas.
 - **Documentación API**: OpenAPI 3.0 en `/api/openapi.json` y visor básico en `/api/docs`.
-- **Operación**: sincronización ERP automática programable (`ERP_AUTO_SYNC_MINUTES`), Dockerfile, docker-compose, scripts de
-  respaldo/restauración y registro de consumo/costo del asistente IA por usuario.
+- **Persistencia PostgreSQL y caché compartida Redis**: todo el estado de la plataforma (usuarios/sesiones, organizaciones,
+  créditos, CRM, campo, ERP, API keys, facturación, notificaciones, webhooks, correo, push, IA) se guarda como documentos JSONB
+  en PostgreSQL (`updata_documents`), con escritura debounce y respaldo automático en archivos JSON locales. Las consultas a la
+  fuente se cachean en memoria (L1) y en Redis (L2 persistente) con TTLs configurables (`CACHE_TTL_MULTIPLIER`, por defecto 2).
+  Si PostgreSQL o Redis no están disponibles, la app sigue funcionando con archivos JSON y caché en memoria.
+- **Operación**: sincronización ERP automática programable (`ERP_AUTO_SYNC_MINUTES`), Dockerfile, docker-compose con
+  PostgreSQL y Redis, scripts de respaldo/restauración y registro de consumo/costo del asistente IA por usuario.
 - **Asistente IA económico**: botón flotante en la esquina inferior derecha del panel que abre un chat en lenguaje natural con OpenRouter y modelos de bajo costo (por defecto
   `google/gemini-2.0-flash-lite-001`), sin modelos de última generación; si no hay clave o OpenRouter falla, responde en
   modo local determinista con costo $0. Incluye límites diarios por usuario/organización, tope de tokens de salida,
@@ -92,7 +97,9 @@ atlas-updata/
 │  ├─ src/webhooks.ts       Webhooks salientes con firma HMAC y registro de entregas
 │  ├─ src/openapi.ts        Especificación OpenAPI 3.0 de la API
 │  ├─ src/scheduler.ts      Sincronización automática programada de conectores ERP
-│  ├─ src/source.ts         Cliente HTTP, caché TTL con deduplicación, reintentos y concurrencia
+│  ├─ src/source.ts         Cliente HTTP, caché L1 en memoria + L2 Redis, deduplicación, reintentos y concurrencia
+│  ├─ src/redisCache.ts     Cliente Redis y caché L2 persistente de respuestas de la fuente
+│  ├─ src/persistence.ts    Documentos JSONB en PostgreSQL por colección con hidratación y escritura debounce
 │  ├─ src/catalog.ts        Sincronización y búsqueda del catálogo (32.882 entidades)
 │  ├─ src/localize.ts       Capa de vocabulario neutro (claves y textos)
 │  ├─ src/workspace.ts      Persistencia local: listas, watchlist y reglas
@@ -594,10 +601,21 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
   conexión, notifica a los administradores y emite webhooks. También existe `POST /api/admin/integrations/erp/sync-all`.
 - **Asistente IA**: historial persistente por usuario/tenant (`GET/DELETE /api/ai/history`), consumo y costo diario por
   organización en `GET /api/admin/ai/usage` y panel de consumo en Administración → API para apps.
-- **Salud y contenedores**: `GET /api/health`. Incluye `Dockerfile`, `docker-compose.yml` (volumen persistente para
-  `server/data`) y scripts `./scripts/backup.sh` / `./scripts/restore.sh` para respaldar y restaurar datos.
-- **Variables de producción**: `APP_PUBLIC_URL`, `COOKIE_SECURE=true`, `TRUST_PROXY=true`, `ALLOWED_ORIGINS`, SMTP y datos
-  de pago. Revisa `.env.example` y `server/.env.example`.
+- **Salud y contenedores**: `GET /api/health` y `GET /api/meta` (incluye estado de PostgreSQL, Redis, caché L1/L2 y
+  telemetría de consultas a la fuente). Incluye `Dockerfile`, `docker-compose.yml` con servicios `updata`, `postgres` y
+  `redis` (volúmenes persistentes) y scripts `./scripts/backup.sh` / `./scripts/restore.sh`.
+- **PostgreSQL**: define `DATABASE_URL` para activar la persistencia principal (tabla `updata_documents` con una fila JSONB
+  por colección). `DB_SAVE_DEBOUNCE_MS` (30 ms por defecto) agrupa escrituras y `DB_POOL_MAX` limita el pool. La conexión se
+  valida al arrancar; si falla, se usan los JSON de `server/data`. Respaldo de la base: `pg_dump "$DATABASE_URL" > updata.sql`
+  y restauración con `psql "$DATABASE_URL" < updata.sql` (además del respaldo de archivos con `./scripts/backup.sh`).
+- **Caché de consultas a la fuente**: cada respuesta de la API de origen se guarda primero en memoria y luego en Redis
+  (`REDIS_URL`, claves `updata:source:*` con expiración). Las peticiones concurrentes idénticas se deduplican y los TTLs base
+  se ajustan con `CACHE_TTL_MULTIPLIER` (por defecto `2`: estado 2 min, resumen 4 min, overview 10 min, analítica 20 min).
+  `GET /api/meta` muestra hits/misses de Redis y de la caché en memoria.
+- **Arranque local con Docker**: levanta PostgreSQL/Redis con `docker run` o `docker compose up -d postgres redis` y copia
+  `DATABASE_URL`/`REDIS_URL` a `server/.env`. Para el stack completo: `docker compose up -d --build`.
+- **Variables de producción**: `APP_PUBLIC_URL`, `COOKIE_SECURE=true`, `TRUST_PROXY=true`, `ALLOWED_ORIGINS`, `DATABASE_URL`,
+  `REDIS_URL`, SMTP y datos de pago. Revisa `.env.example` y `server/.env.example`.
 
 ---
 

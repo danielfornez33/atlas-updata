@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
 import { decryptSecrets, encryptSecrets } from './secrets.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Webhooks salientes por organización con firma HMAC y entregas        */
@@ -82,7 +83,22 @@ function loadStore(): WebhookStore {
   return { webhooks: [], deliveries: [] };
 }
 
+function normalizeStore(input: unknown): WebhookStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<WebhookStore>) : {};
+  return {
+    webhooks: Array.isArray(parsed.webhooks) ? parsed.webhooks : [],
+    deliveries: Array.isArray(parsed.deliveries) ? parsed.deliveries : [],
+  };
+}
+
 let store: WebhookStore = loadStore();
+
+registerStore('webhooks', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStore(data);
+  },
+});
 
 function persist(): void {
   try {
@@ -91,6 +107,7 @@ function persist(): void {
     const tmp = `${WEBHOOKS_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
     fs.renameSync(tmp, WEBHOOKS_FILE);
+    saveRegistered('webhooks');
   } catch (error) {
     console.warn('[webhooks] no se pudo guardar webhooks.json:', (error as Error).message);
   }

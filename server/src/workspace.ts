@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { currentTenantId } from './tenantContext.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 const FILE = path.join(DATA_DIR, 'workspace.json');
 
@@ -88,7 +89,26 @@ function load(): Record<string, Workspace> {
   return { tnt_default: emptyWorkspace() };
 }
 
+function normalizeTenantsStore(input: unknown): Record<string, Workspace> {
+  const parsed = input && typeof input === 'object' ? (input as { tenants?: Record<string, Partial<Workspace>> }) : {};
+  const map: Record<string, Workspace> = {};
+  if (parsed.tenants && typeof parsed.tenants === 'object') {
+    for (const [tenantId, data] of Object.entries(parsed.tenants)) {
+      if (tenantId.trim()) map[tenantId] = normalizeWorkspace(data);
+    }
+  }
+  if (Object.keys(map).length === 0) map.tnt_default = emptyWorkspace();
+  return map;
+}
+
 let tenants: Record<string, Workspace> = load();
+
+registerStore('workspace', {
+  get: () => ({ tenants }),
+  set: (data) => {
+    tenants = normalizeTenantsStore(data);
+  },
+});
 
 function tenantWorkspace(tenantId: string = currentTenantId()): Workspace {
   if (!tenants[tenantId]) tenants[tenantId] = emptyWorkspace();
@@ -100,6 +120,7 @@ function persist(): void {
   const tmp = `${FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ tenants }, null, 2));
   fs.renameSync(tmp, FILE);
+  saveRegistered('workspace');
 }
 
 const state = new Proxy({} as Workspace, {

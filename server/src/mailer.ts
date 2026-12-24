@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { DATA_DIR } from './catalog.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Envío de correo transaccional: SMTP o bandeja local (outbox)         */
@@ -40,6 +41,14 @@ function loadStore(): MailStore {
 
 let store: MailStore = loadStore();
 
+registerStore('mail_outbox', {
+  get: () => store,
+  set: (data) => {
+    const parsed = data && typeof data === 'object' ? (data as Partial<MailStore>) : {};
+    store = { outbox: Array.isArray(parsed.outbox) ? parsed.outbox : [] };
+  },
+});
+
 function persist(): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -47,6 +56,7 @@ function persist(): void {
     const tmp = `${OUTBOX_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
     fs.renameSync(tmp, OUTBOX_FILE);
+    saveRegistered('mail_outbox');
   } catch (error) {
     console.warn('[mailer] no se pudo guardar mail_outbox.json:', (error as Error).message);
   }

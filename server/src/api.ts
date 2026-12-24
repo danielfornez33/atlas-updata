@@ -40,19 +40,28 @@ import * as billing from './billing.js';
 import * as mailer from './mailer.js';
 import * as push from './push.js';
 import * as stripe from './stripe.js';
+import { persistenceStatus } from './persistence.js';
+import { redisStatus } from './redisCache.js';
 import { buildOpenApiSpec } from './openapi.js';
 import * as ai from './ai.js';
 import * as aiHistory from './aiHistory.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
+// Multiplicador configurable de TTLs de caché (L1 en memoria + L2 Redis).
+// Por defecto duplica los tiempos base para reducir consultas repetidas a la fuente.
+const TTL_MULTIPLIER = (() => {
+  const raw = Number(process.env.CACHE_TTL_MULTIPLIER ?? '2');
+  return Number.isFinite(raw) && raw > 0 ? Math.min(60, Math.max(0.1, raw)) : 2;
+})();
+
 const TTL = {
-  status: 60_000,
-  resumen: 120_000,
-  overview: 300_000,
-  details: 300_000,
-  analytics: 600_000,
-  guides: 120_000,
+  status: Math.round(60_000 * TTL_MULTIPLIER),
+  resumen: Math.round(120_000 * TTL_MULTIPLIER),
+  overview: Math.round(300_000 * TTL_MULTIPLIER),
+  details: Math.round(300_000 * TTL_MULTIPLIER),
+  analytics: Math.round(600_000 * TTL_MULTIPLIER),
+  guides: Math.round(120_000 * TTL_MULTIPLIER),
 };
 
 type Handler = (req: Request, res: Response, next: NextFunction) => Promise<unknown>;
@@ -1059,9 +1068,19 @@ a{color:var(--green)}
       now: new Date().toISOString(),
       config: {
         keyConfigured: isKeyConfigured(),
-        cacheTtlMinutes: { status: 1, resumen: 2, overview: 5, analytics: 10 },
+        cacheTtlMultiplier: TTL_MULTIPLIER,
+        cacheTtlMinutes: {
+          status: Math.round(TTL.status / 60_000),
+          resumen: Math.round(TTL.resumen / 60_000),
+          overview: Math.round(TTL.overview / 60_000),
+          details: Math.round(TTL.details / 60_000),
+          analytics: Math.round(TTL.analytics / 60_000),
+          guides: Math.round(TTL.guides / 60_000),
+        },
       },
       cache: cacheStatsSnapshot(),
+      persistence: persistenceStatus(),
+      redis: redisStatus(),
       upstream: upstreamStats(),
       catalog: catalogInfo(),
     });
@@ -1129,7 +1148,7 @@ a{color:var(--green)}
   router.get(
     '/ticker',
     ah(async (_req, res) => {
-      const data = await cached('bff:ticker', 90_000, async () => {
+      const data = await cached('bff:ticker', Math.round(90_000 * TTL_MULTIPLIER), async () => {
         const [resumen, status, overview] = await Promise.all([
           cachedGet<Record<string, unknown>>('export/resumen', {}, TTL.resumen),
           cachedGet<Record<string, unknown>>('analytics/status', {}, TTL.status),

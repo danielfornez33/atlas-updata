@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR, lookupCodesSync } from './catalog.js';
 import { HttpError } from './workspace.js';
 import { DEFAULT_TENANT_ID } from './tenants.js';
+import { registerStore, saveRegistered } from './persistence.js';
 import { getConnector } from './connectors/index.js';
 import { decryptSecrets, encryptSecrets } from './secrets.js';
 import type { ConnectorId, ConnectorTestResult } from './connectors/types.js';
@@ -295,6 +296,7 @@ function persist(): void {
   const tmp = `${ERP_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store));
   fs.renameSync(tmp, ERP_FILE);
+  saveRegistered('erp');
 }
 
 function tenantState(tenantId: string = DEFAULT_TENANT_ID): TenantErpState {
@@ -370,6 +372,25 @@ const DEMO_SELLERS = [
 ];
 
 store = loadStore();
+
+function normalizeStoredErpStore(input: unknown): ErpStore {
+  const parsed = input && typeof input === 'object' ? (input as { tenants?: Record<string, unknown> }) : {};
+  const tenants: Record<string, TenantErpState> = {};
+  if (parsed.tenants && typeof parsed.tenants === 'object') {
+    for (const [tenantId, raw] of Object.entries(parsed.tenants)) {
+      if (tenantId?.trim()) tenants[tenantId] = normalizeTenantState(raw);
+    }
+  }
+  if (!tenants[DEFAULT_TENANT_ID]) tenants[DEFAULT_TENANT_ID] = freshTenantState();
+  return { tenants };
+}
+
+registerStore('erp', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStoredErpStore(data);
+  },
+});
 
 function demoAccounts(): Array<{
   cod_entidad: string;

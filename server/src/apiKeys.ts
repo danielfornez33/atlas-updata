@@ -5,6 +5,7 @@ import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
 import * as tenants from './tenants.js';
 import { runWithTenant } from './tenantContext.js';
+import { registerStore, saveRegistered } from './persistence.js';
 import type { NextFunction, Request, Response } from 'express';
 
 /* ------------------------------------------------------------------ */
@@ -85,21 +86,25 @@ interface ApiKeyStore {
   keys: ApiKeyRecord[];
 }
 
+function normalizeStore(input: unknown): ApiKeyStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<ApiKeyStore>) : {};
+  const keys = Array.isArray(parsed.keys)
+    ? parsed.keys.filter(
+        (key): key is ApiKeyRecord =>
+          Boolean(key) &&
+          typeof key.id === 'string' &&
+          typeof key.tenantId === 'string' &&
+          typeof key.keyHash === 'string' &&
+          typeof key.prefix === 'string',
+      )
+    : [];
+  return { keys };
+}
+
 function loadStore(): ApiKeyStore {
   try {
     if (fs.existsSync(API_KEYS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(API_KEYS_FILE, 'utf8')) as Partial<ApiKeyStore>;
-      const keys = Array.isArray(parsed.keys)
-        ? parsed.keys.filter(
-            (key): key is ApiKeyRecord =>
-              Boolean(key) &&
-              typeof key.id === 'string' &&
-              typeof key.tenantId === 'string' &&
-              typeof key.keyHash === 'string' &&
-              typeof key.prefix === 'string',
-          )
-        : [];
-      return { keys };
+      return normalizeStore(JSON.parse(fs.readFileSync(API_KEYS_FILE, 'utf8')));
     }
   } catch (error) {
     console.warn('[api-keys] no se pudo leer api_keys.json, se reinicia:', (error as Error).message);
@@ -109,11 +114,19 @@ function loadStore(): ApiKeyStore {
 
 let store: ApiKeyStore = loadStore();
 
+registerStore('api_keys', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStore(data);
+  },
+});
+
 function persist(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${API_KEYS_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
   fs.renameSync(tmp, API_KEYS_FILE);
+  saveRegistered('api_keys');
 }
 
 function toPublic(record: ApiKeyRecord): ApiKeyPublic {

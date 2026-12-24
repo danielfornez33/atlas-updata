@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Asistente IA económico (OpenRouter) + respaldo local sin costo      */
@@ -210,11 +211,15 @@ function emptyCounters(): AiUsageCounters {
   return { requests: 0, localAnswers: 0, promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0 };
 }
 
+function normalizeUsageStore(input: unknown): AiUsageStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<AiUsageStore>) : {};
+  return { days: parsed.days && typeof parsed.days === 'object' ? parsed.days : {} };
+}
+
 function loadUsage(): AiUsageStore {
   try {
     if (fs.existsSync(USAGE_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8')) as Partial<AiUsageStore>;
-      if (parsed && parsed.days && typeof parsed.days === 'object') return { days: parsed.days };
+      return normalizeUsageStore(JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8')));
     }
   } catch (error) {
     console.warn('[ai] no se pudo leer ai_usage.json, se reinicia:', (error as Error).message);
@@ -223,6 +228,13 @@ function loadUsage(): AiUsageStore {
 }
 
 let usageStore: AiUsageStore = loadUsage();
+
+registerStore('ai_usage', {
+  get: () => usageStore,
+  set: (data) => {
+    usageStore = normalizeUsageStore(data);
+  },
+});
 
 function persistUsage(): void {
   try {
@@ -234,6 +246,7 @@ function persistUsage(): void {
     const tmp = `${USAGE_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(usageStore, null, 2));
     fs.renameSync(tmp, USAGE_FILE);
+    saveRegistered('ai_usage');
   } catch (error) {
     console.warn('[ai] no se pudo guardar ai_usage.json:', (error as Error).message);
   }

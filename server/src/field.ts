@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR, lookupCodesSync } from './catalog.js';
 import { HttpError } from './workspace.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Operación de campo: rutas, visitas, prospectos y geocercas           */
@@ -332,7 +333,26 @@ function loadStore(): Record<string, FieldStore> {
   return { tnt_default: freshStore() };
 }
 
+function normalizeTenantsStore(input: unknown): Record<string, FieldStore> {
+  const parsed = input && typeof input === 'object' ? (input as { tenants?: Record<string, Partial<FieldStore>> }) : {};
+  const map: Record<string, FieldStore> = {};
+  if (parsed.tenants && typeof parsed.tenants === 'object') {
+    for (const [tenantId, data] of Object.entries(parsed.tenants)) {
+      if (tenantId.trim()) map[tenantId] = normalizeFieldStore(data);
+    }
+  }
+  if (Object.keys(map).length === 0) map.tnt_default = freshStore();
+  return map;
+}
+
 let tenants: Record<string, FieldStore> = loadStore();
+
+registerStore('field', {
+  get: () => ({ tenants }),
+  set: (data) => {
+    tenants = normalizeTenantsStore(data);
+  },
+});
 
 function tenantStore(tenantId: string = currentTenantId()): FieldStore {
   if (!tenants[tenantId]) tenants[tenantId] = freshStore();
@@ -344,6 +364,7 @@ function persist(): void {
   const tmp = `${FIELD_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ tenants }, null, 2));
   fs.renameSync(tmp, FIELD_FILE);
+  saveRegistered('field');
 }
 
 const store = new Proxy({} as FieldStore, {

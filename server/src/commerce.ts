@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR, normalizeText } from './catalog.js';
 import { HttpError } from './workspace.js';
 import { DEFAULT_TENANT_ID } from './tenants.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Planes de droguería, bolsa compartida de créditos y salvaguardas     */
@@ -306,13 +307,37 @@ function loadStore(): CommerceStore {
   return { pools: { [DEFAULT_TENANT_ID]: freshPool(DEFAULT_TENANT_ID) }, costs: { ...DEFAULT_COSTS }, transactions: [] };
 }
 
+function normalizeStoredStore(input: unknown): CommerceStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<CommerceStore>) : {};
+  const pools: Record<string, Wallet> = {};
+  if (parsed.pools && typeof parsed.pools === 'object') {
+    for (const [tenantId, pool] of Object.entries(parsed.pools)) {
+      if (tenantId.trim() && pool && typeof pool === 'object') pools[tenantId] = pool;
+    }
+  }
+  if (Object.keys(pools).length === 0) pools[DEFAULT_TENANT_ID] = freshPool(DEFAULT_TENANT_ID);
+  return {
+    pools,
+    costs: { ...DEFAULT_COSTS, ...(parsed.costs ?? {}) },
+    transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+  };
+}
+
 let store: CommerceStore = loadStore();
+
+registerStore('commerce', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStoredStore(data);
+  },
+});
 
 function persist(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${COMMERCE_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
   fs.renameSync(tmp, COMMERCE_FILE);
+  saveRegistered('commerce');
 }
 
 function newId(prefix: string): string {

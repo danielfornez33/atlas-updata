@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
 import { currentTenantId } from './tenantContext.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* CRM para fuerzas de ventas en campo                                  */
@@ -138,7 +139,26 @@ function loadStore(): Record<string, CrmStore> {
   return { tnt_default: { deals: [], activities: [] } };
 }
 
+function normalizeTenantsStore(input: unknown): Record<string, CrmStore> {
+  const parsed = input && typeof input === 'object' ? (input as { tenants?: Record<string, Partial<CrmStore>> }) : {};
+  const map: Record<string, CrmStore> = {};
+  if (parsed.tenants && typeof parsed.tenants === 'object') {
+    for (const [tenantId, data] of Object.entries(parsed.tenants)) {
+      if (tenantId.trim()) map[tenantId] = normalizeCrmStore(data);
+    }
+  }
+  if (Object.keys(map).length === 0) map.tnt_default = { deals: [], activities: [] };
+  return map;
+}
+
 let tenants: Record<string, CrmStore> = loadStore();
+
+registerStore('crm', {
+  get: () => ({ tenants }),
+  set: (data) => {
+    tenants = normalizeTenantsStore(data);
+  },
+});
 
 function tenantStore(tenantId: string = currentTenantId()): CrmStore {
   if (!tenants[tenantId]) tenants[tenantId] = { deals: [], activities: [] };
@@ -150,6 +170,7 @@ function persist(): void {
   const tmp = `${CRM_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ tenants }, null, 2));
   fs.renameSync(tmp, CRM_FILE);
+  saveRegistered('crm');
 }
 
 const store = new Proxy({} as CrmStore, {

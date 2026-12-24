@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
+import { registerStore, saveRegistered } from './persistence.js';
 import * as tenants from './tenants.js';
 import * as mailer from './mailer.js';
 
@@ -294,32 +295,36 @@ function freshStore(): AuthStore {
   return { roles: defaultRoles(), users: seedUsers(), sessions: [], audit: [], loginChallenges: [] };
 }
 
+function normalizeStore(input: unknown): AuthStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<AuthStore>) : {};
+  const store: AuthStore = {
+    roles: Array.isArray(parsed.roles) && parsed.roles.length ? parsed.roles : defaultRoles(),
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+    audit: Array.isArray(parsed.audit) ? parsed.audit : [],
+    loginChallenges: Array.isArray(parsed.loginChallenges) ? parsed.loginChallenges : [],
+  };
+  // Fusiona roles nuevos que no existan en archivos antiguos
+  for (const role of defaultRoles()) {
+    if (!store.roles.some((r) => r.id === role.id)) store.roles.push(role);
+  }
+  // Garantiza que el rol superadmin siempre tenga todos los permisos
+  const superadmin = store.roles.find((r) => r.id === 'superadmin');
+  if (superadmin) {
+    superadmin.permissions = [...ALL_PERMISSIONS];
+    superadmin.locked = true;
+  }
+  if (store.users.length === 0) store.users = seedUsers();
+  for (const user of store.users) {
+    if (!user.tenantId || !tenants.getTenant(user.tenantId)) user.tenantId = tenants.DEFAULT_TENANT_ID;
+  }
+  return store;
+}
+
 function loadStore(): AuthStore {
   try {
     if (fs.existsSync(AUTH_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) as Partial<AuthStore>;
-      const store: AuthStore = {
-        roles: Array.isArray(parsed.roles) && parsed.roles.length ? parsed.roles : defaultRoles(),
-        users: Array.isArray(parsed.users) ? parsed.users : [],
-        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-        audit: Array.isArray(parsed.audit) ? parsed.audit : [],
-        loginChallenges: Array.isArray(parsed.loginChallenges) ? parsed.loginChallenges : [],
-      };
-      // Fusiona roles nuevos que no existan en archivos antiguos
-      for (const role of defaultRoles()) {
-        if (!store.roles.some((r) => r.id === role.id)) store.roles.push(role);
-      }
-      // Garantiza que el rol superadmin siempre tenga todos los permisos
-      const superadmin = store.roles.find((r) => r.id === 'superadmin');
-      if (superadmin) {
-        superadmin.permissions = [...ALL_PERMISSIONS];
-        superadmin.locked = true;
-      }
-      if (store.users.length === 0) store.users = seedUsers();
-      for (const user of store.users) {
-        if (!user.tenantId || !tenants.getTenant(user.tenantId)) user.tenantId = tenants.DEFAULT_TENANT_ID;
-      }
-      return store;
+      return normalizeStore(JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')));
     }
   } catch (error) {
     console.warn('[auth] no se pudo leer auth.json, se reinicia el almacén:', (error as Error).message);
@@ -329,11 +334,19 @@ function loadStore(): AuthStore {
 
 let store: AuthStore = loadStore();
 
+registerStore('auth', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStore(data);
+  },
+});
+
 function persist(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${AUTH_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
   fs.renameSync(tmp, AUTH_FILE);
+  saveRegistered('auth');
 }
 
 // Persiste la semilla inicial para que los IDs y hashes sean estables entre reinicios

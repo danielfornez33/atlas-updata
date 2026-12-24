@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import * as webpush from 'web-push';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Notificaciones Push Web (VAPID) por usuario y organización           */
@@ -65,12 +66,21 @@ function loadSubs(): PushStore {
 
 let store: PushStore = loadSubs();
 
+registerStore('push_subscriptions', {
+  get: () => store,
+  set: (data) => {
+    const parsed = data && typeof data === 'object' ? (data as Partial<PushStore>) : {};
+    store = { subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [] };
+  },
+});
+
 function persist(): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = `${SUBS_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
     fs.renameSync(tmp, SUBS_FILE);
+    saveRegistered('push_subscriptions');
   } catch (error) {
     console.warn('[push] no se pudo guardar push_subscriptions.json:', (error as Error).message);
   }

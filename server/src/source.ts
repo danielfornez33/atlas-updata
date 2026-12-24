@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import * as redisCache from './redisCache.js';
 
 const BASE_URL = (process.env.SOURCE_BASE_URL || '').replace(/\/+$/, '');
 const API_KEY = process.env.SOURCE_API_KEY || '';
@@ -63,6 +64,7 @@ export function cacheStatsSnapshot() {
     liveEntries: live,
     inflight: inflight.size,
     ...cacheStats,
+    redis: redisCache.redisStatus(),
   };
 }
 
@@ -83,6 +85,10 @@ function pruneCache() {
   }
 }
 
+function redisKey(key: string): string {
+  return `updata:source:${crypto.createHash('sha256').update(key).digest('hex')}`;
+}
+
 export async function cached<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
   const hit = store.get(key);
   if (hit && hit.expires > Date.now()) {
@@ -94,16 +100,25 @@ export async function cached<T>(key: string, ttlMs: number, fn: () => Promise<T>
     cacheStats.dedup++;
     return pending as Promise<T>;
   }
-  cacheStats.misses++;
-  const promise = fn()
-    .then((value) => {
-      store.set(key, { value, expires: Date.now() + ttlMs, createdAt: Date.now() });
+  const promise = (async () => {
+    const remoteKey = redisKey(key);
+    // Caché L2 compartida/persistente en Redis (sobrevive reinicios y múltiples instancias).
+    const remote = await redisCache.redisGet<T>(remoteKey);
+    if (remote.hit) {
+      cacheStats.hits++;
+      store.set(key, { value: remote.value, expires: Date.now() + ttlMs, createdAt: Date.now() });
       pruneCache();
-      return value;
-    })
-    .finally(() => {
-      inflight.delete(key);
-    });
+      return remote.value;
+    }
+    cacheStats.misses++;
+    const value = await fn();
+    store.set(key, { value, expires: Date.now() + ttlMs, createdAt: Date.now() });
+    pruneCache();
+    void redisCache.redisSet(remoteKey, value, ttlMs);
+    return value;
+  })().finally(() => {
+    inflight.delete(key);
+  });
   inflight.set(key, promise);
   return promise;
 }

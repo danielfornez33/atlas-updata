@@ -3,6 +3,11 @@ services:
     build: .
     container_name: updata
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
       - "8787:8787"
     env_file:
@@ -11,6 +16,8 @@ services:
       NODE_ENV: production
       PORT: 8787
       APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:8787}
+      DATABASE_URL: ${DATABASE_URL:-postgres://updata:updata_dev_password@postgres:5432/updata}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
     volumes:
       - updata-data:/app/server/data
     healthcheck:
@@ -19,5 +26,36 @@ services:
       timeout: 5s
       retries: 3
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: updata-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-updata}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-updata_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-updata}
+    volumes:
+      - updata-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-updata} -d ${POSTGRES_DB:-updata}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: updata-cache
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - updata-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
   updata-data:
+  updata-pg:
+  updata-redis:

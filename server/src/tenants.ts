@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Multi-tenant: organizaciones (droguerías) clientes de la plataforma  */
@@ -36,23 +37,27 @@ function defaultTenant(): Tenant {
   };
 }
 
+function normalizeStore(input: unknown): TenantStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<TenantStore>) : {};
+  const list = Array.isArray(parsed.tenants) ? parsed.tenants : [];
+  const normalized = list
+    .filter((item) => item && typeof item.id === 'string' && item.id.trim())
+    .map((item) => ({
+      id: item.id,
+      name: typeof item.name === 'string' && item.name.trim() ? item.name : item.id,
+      slug: typeof item.slug === 'string' && item.slug.trim() ? item.slug : item.id,
+      active: item.active !== false,
+      createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
+    }));
+  if (!normalized.some((item) => item.id === DEFAULT_TENANT_ID)) normalized.unshift(defaultTenant());
+  return { tenants: normalized };
+}
+
 function loadStore(): TenantStore {
   try {
     if (fs.existsSync(TENANTS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(TENANTS_FILE, 'utf8')) as Partial<TenantStore>;
-      const list = Array.isArray(parsed.tenants) ? parsed.tenants : [];
-      const normalized = list
-        .filter((item) => item && typeof item.id === 'string' && item.id.trim())
-        .map((item) => ({
-          id: item.id,
-          name: typeof item.name === 'string' && item.name.trim() ? item.name : item.id,
-          slug: typeof item.slug === 'string' && item.slug.trim() ? item.slug : item.id,
-          active: item.active !== false,
-          createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
-          updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
-        }));
-      if (!normalized.some((item) => item.id === DEFAULT_TENANT_ID)) normalized.unshift(defaultTenant());
-      return { tenants: normalized };
+      return normalizeStore(JSON.parse(fs.readFileSync(TENANTS_FILE, 'utf8')));
     }
   } catch (error) {
     console.warn('[tenants] no se pudo leer tenants.json, se reinicia:', (error as Error).message);
@@ -62,11 +67,19 @@ function loadStore(): TenantStore {
 
 let store: TenantStore = loadStore();
 
+registerStore('tenants', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStore(data);
+  },
+});
+
 function persist(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${TENANTS_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
   fs.renameSync(tmp, TENANTS_FILE);
+  saveRegistered('tenants');
 }
 
 // Garantiza que el archivo exista desde el arranque para los respaldos.

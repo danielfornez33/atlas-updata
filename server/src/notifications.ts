@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import * as push from './push.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Centro de notificaciones por organización y usuario                  */
@@ -42,6 +43,14 @@ function loadStore(): NotificationStore {
 
 let store: NotificationStore = loadStore();
 
+registerStore('notifications', {
+  get: () => store,
+  set: (data) => {
+    const parsed = data && typeof data === 'object' ? (data as Partial<NotificationStore>) : {};
+    store = { items: Array.isArray(parsed.items) ? parsed.items : [] };
+  },
+});
+
 function persist(): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -49,6 +58,7 @@ function persist(): void {
     const tmp = `${NOTIFICATIONS_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
     fs.renameSync(tmp, NOTIFICATIONS_FILE);
+    saveRegistered('notifications');
   } catch (error) {
     console.warn('[notifications] no se pudo guardar notifications.json:', (error as Error).message);
   }

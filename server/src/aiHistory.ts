@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './catalog.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Historial de conversaciones del asistente IA por usuario y tenant   */
@@ -28,11 +29,15 @@ interface AiChatStore {
 const CHATS_FILE = path.join(DATA_DIR, 'ai_chats.json');
 const MAX_MESSAGES = 40;
 
+function normalizeStore(input: unknown): AiChatStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<AiChatStore>) : {};
+  return { conversations: parsed.conversations && typeof parsed.conversations === 'object' ? parsed.conversations : {} };
+}
+
 function loadStore(): AiChatStore {
   try {
     if (fs.existsSync(CHATS_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(CHATS_FILE, 'utf8')) as Partial<AiChatStore>;
-      return { conversations: parsed.conversations && typeof parsed.conversations === 'object' ? parsed.conversations : {} };
+      return normalizeStore(JSON.parse(fs.readFileSync(CHATS_FILE, 'utf8')));
     }
   } catch (error) {
     console.warn('[ai] no se pudo leer ai_chats.json:', (error as Error).message);
@@ -42,12 +47,20 @@ function loadStore(): AiChatStore {
 
 let store: AiChatStore = loadStore();
 
+registerStore('ai_chats', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStore(data);
+  },
+});
+
 function persist(): void {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = `${CHATS_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
     fs.renameSync(tmp, CHATS_FILE);
+    saveRegistered('ai_chats');
   } catch (error) {
     console.warn('[ai] no se pudo guardar ai_chats.json:', (error as Error).message);
   }

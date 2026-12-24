@@ -7,6 +7,8 @@ import { createApiRouter } from './api.js';
 import { ensureCatalog } from './catalog.js';
 import { isKeyConfigured } from './source.js';
 import { startScheduler } from './scheduler.js';
+import { closePersistence, initPersistence } from './persistence.js';
+import { closeRedis, initRedis } from './redisCache.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -87,16 +89,49 @@ if (fs.existsSync(path.join(WEB_DIST, 'index.html'))) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`\n  Updata BFF escuchando en http://localhost:${PORT}`);
-  console.log(`  Fuente de datos: ${process.env.SOURCE_BASE_URL || 'no configurada'}`);
-  console.log(`  Clave de la fuente configurada: ${isKeyConfigured() ? 'sí (solo servidor)' : 'NO — revisa server/.env'}`);
-  if (fs.existsSync(path.join(WEB_DIST, 'index.html'))) {
-    console.log('  Frontend compilado servido desde web/dist');
-  }
-  startScheduler();
-  // Precalentamiento del catálogo en segundo plano (no bloquea el arranque)
-  ensureCatalog()
-    .then((catalog) => console.log(`  Catálogo precargado: ${catalog.items.length} entidades`))
-    .catch((error) => console.warn(`  Catálogo no precargado: ${(error as Error).message}`));
+async function bootstrap(): Promise<void> {
+  // Hidratar la persistencia (PostgreSQL si está configurado) y la caché L2 (Redis)
+  // antes de aceptar tráfico. Si alguno no está disponible se mantiene el respaldo local.
+  await initPersistence();
+  await initRedis();
+
+  const server = app.listen(PORT, () => {
+    console.log(`\n  Updata BFF escuchando en http://localhost:${PORT}`);
+    console.log(`  Fuente de datos: ${process.env.SOURCE_BASE_URL || 'no configurada'}`);
+    console.log(`  Clave de la fuente configurada: ${isKeyConfigured() ? 'sí (solo servidor)' : 'NO — revisa server/.env'}`);
+    if (fs.existsSync(path.join(WEB_DIST, 'index.html'))) {
+      console.log('  Frontend compilado servido desde web/dist');
+    }
+    startScheduler();
+    // Precalentamiento del catálogo en segundo plano (no bloquea el arranque)
+    ensureCatalog()
+      .then((catalog) => console.log(`  Catálogo precargado: ${catalog.items.length} entidades`))
+      .catch((error) => console.warn(`  Catálogo no precargado: ${(error as Error).message}`));
+  });
+
+  let closing = false;
+  const stop = (signal: string) => {
+    if (closing) return;
+    closing = true;
+    console.log(`\n[server] ${signal} recibido, guardando datos y cerrando...`);
+    const force = setTimeout(() => process.exit(1), 8000);
+    force.unref();
+    void (async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await closePersistence();
+      await closeRedis();
+      clearTimeout(force);
+      process.exit(0);
+    })().catch((error) => {
+      console.error('[server] error al cerrar:', error instanceof Error ? error.message : error);
+      process.exit(1);
+    });
+  };
+  process.on('SIGINT', () => stop('SIGINT'));
+  process.on('SIGTERM', () => stop('SIGTERM'));
+}
+
+bootstrap().catch((error) => {
+  console.error('[server] no se pudo iniciar:', error instanceof Error ? error.message : error);
+  process.exit(1);
 });

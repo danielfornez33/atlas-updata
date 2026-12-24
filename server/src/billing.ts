@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
 import * as commerce from './commerce.js';
+import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
 /* Facturación SaaS: suscripción, facturas y pagos manuales             */
@@ -93,7 +94,19 @@ function loadStore(): BillingStore {
   return { tenants: {} };
 }
 
+function normalizeStore(input: unknown): BillingStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<BillingStore>) : {};
+  return { tenants: parsed.tenants && typeof parsed.tenants === 'object' ? parsed.tenants : {} };
+}
+
 let store: BillingStore = loadStore();
+
+registerStore('billing', {
+  get: () => store,
+  set: (data) => {
+    store = normalizeStore(data);
+  },
+});
 
 function persist(): void {
   try {
@@ -101,6 +114,7 @@ function persist(): void {
     const tmp = `${BILLING_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
     fs.renameSync(tmp, BILLING_FILE);
+    saveRegistered('billing');
   } catch (error) {
     console.warn('[billing] no se pudo guardar billing.json:', (error as Error).message);
   }

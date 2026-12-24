@@ -11,6 +11,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Webhook,
   X,
@@ -19,10 +20,19 @@ import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { useAsync } from '../lib/hooks';
 import { cn, errorMessage, fmtDate, timeAgo } from '../lib/format';
-import type { ApiKeyRecord, ApiKeysResponse, ApiScope } from '../lib/types';
+import type { ApiKeyRecord, ApiKeysResponse, ApiScope, WebhookDelivery, WebhookRecord, WebhooksResponse } from '../lib/types';
 import { ErrorBlock, LoadingBlock, Panel, StatCard } from './ui';
 
 const DEFAULT_SCOPES: ApiScope[] = ['catalog:read', 'erp:read', 'credits:read', 'rates:read'];
+
+interface AiUsageResponse {
+  date: string;
+  provider: string;
+  model: string;
+  limits: { dailyRequestsPerUser: number; dailyRequestsPerTenant: number; maxOutputTokens: number };
+  tenantUsage: { requests: number; localAnswers: number; promptTokens: number; completionTokens: number; estimatedCostUsd: number };
+  users: Array<{ userId: string; name: string; email: string; requests: number; localAnswers: number; promptTokens: number; completionTokens: number; estimatedCostUsd: number }>;
+}
 
 function tenantBody(tenantId: string): Record<string, unknown> {
   return tenantId ? { tenantId } : {};
@@ -68,6 +78,22 @@ export function AdminApi({
   const [creating, setCreating] = useState(false);
   const [createdKey, setCreatedKey] = useState<{ key: string; record: ApiKeyRecord } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const aiUsageState = useAsync<AiUsageResponse>(
+    () => api.get<AiUsageResponse>('/admin/ai/usage', selectedTenantId ? { tenantId: selectedTenantId } : undefined),
+    [selectedTenantId],
+  );
+  const webhooksState = useAsync<WebhooksResponse>(
+    () => api.get<WebhooksResponse>('/admin/webhooks', selectedTenantId ? { tenantId: selectedTenantId } : undefined),
+    [selectedTenantId],
+  );
+  const webhookData = webhooksState.data;
+  const [webhookOpen, setWebhookOpen] = useState(false);
+  const [whName, setWhName] = useState('');
+  const [whUrl, setWhUrl] = useState('');
+  const [whDescription, setWhDescription] = useState('');
+  const [whEvents, setWhEvents] = useState<string[]>(['payment.approved', 'erp.sync.error']);
+  const [whSecret, setWhSecret] = useState<{ secret: string; webhook: WebhookRecord } | null>(null);
+  const [whBusy, setWhBusy] = useState<string | null>(null);
 
   const currentTenantId = data?.tenant?.id || selectedTenantId || user?.tenantId || '';
   const isSuperadmin = user?.roleId === 'superadmin';
@@ -178,6 +204,119 @@ export function AdminApi({
       toast(errorMessage(error), 'error');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const reloadWebhooks = (
+    updater?: (prev: WebhooksResponse) => WebhooksResponse,
+  ) => {
+    if (updater) webhooksState.setData((prev) => (prev ? updater(prev) : prev));
+    else webhooksState.reload();
+  };
+
+  const createWebhook = async () => {
+    if (whName.trim().length < 2) {
+      toast('Indica un nombre para el webhook.', 'error');
+      return;
+    }
+    if (!/^https?:\/\//i.test(whUrl.trim())) {
+      toast('La URL debe iniciar con http:// o https://.', 'error');
+      return;
+    }
+    if (!whEvents.length) {
+      toast('Selecciona al menos un evento.', 'error');
+      return;
+    }
+    setWhBusy('create');
+    try {
+      const res = await api.post<{ webhook: WebhookRecord; secret: string }>('/admin/webhooks', {
+        ...tenantBody(currentTenantId),
+        name: whName.trim(),
+        url: whUrl.trim(),
+        events: whEvents,
+        description: whDescription.trim(),
+      });
+      setWhSecret({ secret: res.secret, webhook: res.webhook });
+      setWhName('');
+      setWhUrl('');
+      setWhDescription('');
+      setWebhookOpen(false);
+      reloadWebhooks((prev) => ({ ...prev, webhooks: [res.webhook, ...prev.webhooks] }));
+      toast(`Webhook «${res.webhook.name}» creado. Copia el secreto ahora.`, 'success');
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setWhBusy(null);
+    }
+  };
+
+  const toggleWebhook = async (record: WebhookRecord) => {
+    setWhBusy(record.id);
+    try {
+      const res = await api.patch<{ webhook: WebhookRecord }>(
+        `/admin/webhooks/${record.id}${tenantQuery(currentTenantId)}`,
+        { ...tenantBody(currentTenantId), active: !record.active },
+      );
+      reloadWebhooks((prev) => ({ ...prev, webhooks: prev.webhooks.map((item) => (item.id === record.id ? res.webhook : item)) }));
+      toast(res.webhook.active ? `Webhook «${res.webhook.name}» activado.` : `Webhook «${res.webhook.name}» pausado.`, 'success');
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setWhBusy(null);
+    }
+  };
+
+  const testWebhook = async (record: WebhookRecord) => {
+    setWhBusy(record.id);
+    try {
+      const res = await api.post<{ delivery: WebhookDelivery }>(
+        `/admin/webhooks/${record.id}/test${tenantQuery(currentTenantId)}`,
+        tenantBody(currentTenantId),
+      );
+      reloadWebhooks((prev) => ({ ...prev, deliveries: [res.delivery, ...prev.deliveries].slice(0, 50) }));
+      toast(
+        res.delivery.status === 'success'
+          ? `Webhook de prueba entregado (HTTP ${res.delivery.statusCode ?? 200}).`
+          : `El webhook falló: ${res.delivery.error ?? res.delivery.statusCode ?? 'sin respuesta'}.`,
+        res.delivery.status === 'success' ? 'success' : 'error',
+      );
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setWhBusy(null);
+    }
+  };
+
+  const rotateWebhookSecret = async (record: WebhookRecord) => {
+    if (!window.confirm(`Se generará un nuevo secreto para «${record.name}». El secreto anterior dejará de validar firmas. ¿Continuar?`)) return;
+    setWhBusy(record.id);
+    try {
+      const res = await api.post<{ webhook: WebhookRecord; secret: string }>(
+        `/admin/webhooks/${record.id}/rotate-secret${tenantQuery(currentTenantId)}`,
+        tenantBody(currentTenantId),
+      );
+      setWhSecret({ secret: res.secret, webhook: res.webhook });
+      reloadWebhooks((prev) => ({ ...prev, webhooks: prev.webhooks.map((item) => (item.id === record.id ? res.webhook : item)) }));
+      toast('Secreto del webhook rotado. Cópialo ahora.', 'success');
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setWhBusy(null);
+    }
+  };
+
+  const deleteWebhook = async (record: WebhookRecord) => {
+    if (!window.confirm(`Se eliminará el webhook «${record.name}». ¿Continuar?`)) return;
+    setWhBusy(record.id);
+    try {
+      await api.delete(`/admin/webhooks/${record.id}${tenantQuery(currentTenantId)}`);
+      reloadWebhooks((prev) => ({ ...prev, webhooks: prev.webhooks.filter((item) => item.id !== record.id) }));
+      if (whSecret?.webhook.id === record.id) setWhSecret(null);
+      toast(`Webhook «${record.name}» eliminado.`, 'success');
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setWhBusy(null);
     }
   };
 
@@ -501,6 +640,242 @@ export function AdminApi({
           <strong className="text-mist-300">Buenas prácticas:</strong> usa una clave por aplicación, revócala o rótala si se filtra, asigna solo los
           permisos necesarios y no la incluyas en código público ni en el frontend. Las claves se guardan como hash SHA-256 y se muestran una única vez.
         </div>
+      </Panel>
+
+      <Panel
+        title="Webhooks salientes"
+        eyebrow="Notifica a otras aplicaciones cuando ocurra un evento"
+        icon={Webhook}
+        actions={
+          <div className="flex items-center gap-1.5">
+            <button type="button" className="btn btn-xs btn-ghost" onClick={() => webhooksState.reload()} disabled={webhooksState.loading}>
+              <RefreshCw className={cn('h-3 w-3', webhooksState.loading && 'animate-spin')} /> Actualizar
+            </button>
+            {canManage && (
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => setWebhookOpen((value) => !value)}>
+                <Plus className="h-3.5 w-3.5" /> Nuevo webhook
+              </button>
+            )}
+          </div>
+        }
+        bodyClassName="space-y-4"
+      >
+        {!canManage ? (
+          <p className="text-[11.5px] text-mist-500">Necesitas permiso de gestión de integraciones para administrar webhooks.</p>
+        ) : webhookOpen ? (
+          <div className="space-y-3 rounded-lg border border-line bg-abyss-925/50 p-3.5">
+            <div className="grid gap-3 md:grid-cols-2">
+              <div>
+                <label htmlFor="wh-name" className="label mb-1.5 block">Nombre <span className="text-rose-300">*</span></label>
+                <input id="wh-name" className="input" value={whName} onChange={(event) => setWhName(event.target.value)} placeholder="Integrador contable, ERP externo…" maxLength={80} />
+              </div>
+              <div>
+                <label htmlFor="wh-url" className="label mb-1.5 block">URL de destino <span className="text-rose-300">*</span></label>
+                <input id="wh-url" className="input" value={whUrl} onChange={(event) => setWhUrl(event.target.value)} placeholder="https://miapp.com/webhooks/updata" />
+              </div>
+              <div className="md:col-span-2">
+                <label htmlFor="wh-desc" className="label mb-1.5 block">Descripción (opcional)</label>
+                <input id="wh-desc" className="input" value={whDescription} onChange={(event) => setWhDescription(event.target.value)} placeholder="Qué hace esta integración" maxLength={240} />
+              </div>
+            </div>
+            <div>
+              <div className="label mb-2">Eventos suscritos</div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {(webhookData?.events ?? []).map((eventDef) => {
+                  const checked = whEvents.includes(eventDef.key);
+                  return (
+                    <label key={eventDef.key} className={cn('flex cursor-pointer items-start gap-2 rounded-md border px-2.5 py-2 text-[11px] transition-colors', checked ? 'border-signal/40 bg-signal/[0.06]' : 'border-line bg-abyss-900/50 hover:border-line-strong')}>
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 h-3.5 w-3.5 accent-[var(--accent)]"
+                        checked={checked}
+                        onChange={() => setWhEvents((prev) => (checked ? prev.filter((item) => item !== eventDef.key) : [...prev, eventDef.key]))}
+                      />
+                      <span>
+                        <span className="block font-medium text-mist-200">{eventDef.label}</span>
+                        <code className="mt-0.5 block font-mono text-[9.5px] text-mist-500">{eventDef.key}</code>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setWebhookOpen(false)}>Cancelar</button>
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => void createWebhook()} disabled={whBusy === 'create'}>
+                {whBusy === 'create' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Webhook className="h-3.5 w-3.5" />} Crear webhook
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {whSecret && (
+          <div className="rounded-lg border border-amber/35 bg-amber/[0.06] p-3.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="text-[11.5px] font-semibold text-amber-200">
+                Secreto del webhook «{whSecret.webhook.name}» (se muestra una sola vez)
+              </div>
+              <button type="button" className="btn btn-xs btn-ghost" onClick={() => setWhSecret(null)} aria-label="Cerrar secreto">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded border border-line bg-abyss-925 px-2.5 py-1.5 font-mono text-[10.5px] text-mist-100">{whSecret.secret}</code>
+              <button type="button" className="btn btn-xs btn-primary" onClick={() => void copy(whSecret.secret, 'Secreto del webhook')}>
+                <Copy className="h-3 w-3" /> Copiar
+              </button>
+            </div>
+            <p className="mt-2 text-[10.5px] leading-snug text-mist-500">
+              Firma cada envío con HMAC-SHA256 del cuerpo usando este secreto y compáralo con el encabezado
+              <code className="mx-1 rounded bg-abyss-925 px-1 font-mono text-[10px]">X-Updata-Signature: sha256=…</code>.
+            </p>
+          </div>
+        )}
+
+        {webhooksState.loading && !webhookData ? (
+          <LoadingBlock label="Cargando webhooks" />
+        ) : webhookData && webhookData.webhooks.length > 0 ? (
+          <div className="space-y-2.5">
+            {webhookData.webhooks.map((record) => (
+              <div key={record.id} className="rounded-lg border border-line bg-abyss-900/40 p-3.5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12.5px] font-semibold text-mist-50">{record.name}</span>
+                      {record.active ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-400/[0.08] px-2 py-0.5 text-[10px] font-semibold text-emerald-300"><CheckCircle2 className="h-3 w-3" /> Activo</span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-amber/30 bg-amber/[0.08] px-2 py-0.5 text-[10px] font-semibold text-amber-300"><AlertTriangle className="h-3 w-3" /> Pausado</span>
+                      )}
+                    </div>
+                    <div className="mt-1 break-all font-mono text-[10.5px] text-mist-300">{record.url}</div>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-mist-500">
+                      <span>Secreto {record.secretPreview}</span>
+                      <span>Creado por {record.createdBy}</span>
+                      {record.description && <span>{record.description}</span>}
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {record.events.map((eventName) => (
+                        <span key={eventName} className="rounded border border-line bg-abyss-925 px-1.5 py-0.5 font-mono text-[9.5px] text-mist-400">{eventName}</span>
+                      ))}
+                    </div>
+                  </div>
+                  {canManage && (
+                    <div className="flex shrink-0 flex-wrap gap-1.5">
+                      <button type="button" className="btn btn-xs btn-ghost" onClick={() => void testWebhook(record)} disabled={whBusy === record.id}>
+                        {whBusy === record.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Webhook className="h-3 w-3" />} Probar
+                      </button>
+                      <button type="button" className="btn btn-xs btn-ghost" onClick={() => void toggleWebhook(record)} disabled={whBusy === record.id}>
+                        {record.active ? 'Pausar' : 'Activar'}
+                      </button>
+                      <button type="button" className="btn btn-xs btn-ghost" onClick={() => void rotateWebhookSecret(record)} disabled={whBusy === record.id}>
+                        <KeyRound className="h-3 w-3" /> Rotar secreto
+                      </button>
+                      <button type="button" className="btn btn-xs btn-ghost text-rose-300" onClick={() => void deleteWebhook(record)} disabled={whBusy === record.id}>
+                        <Trash2 className="h-3 w-3" /> Eliminar
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-lg border border-dashed border-line bg-abyss-925/40 px-4 py-5 text-center text-[11.5px] text-mist-500">
+            Sin webhooks configurados. Crea uno para recibir pagos, sincronizaciones ERP y eventos de la organización en tu aplicación.
+          </div>
+        )}
+
+        {webhookData && webhookData.deliveries.length > 0 && (
+          <div>
+            <div className="label mb-2">Últimas entregas</div>
+            <div className="overflow-x-auto rounded-lg border border-line">
+              <table className="table-shell">
+                <thead>
+                  <tr><th>Fecha</th><th>Evento</th><th>Estado</th><th className="hidden sm:table-cell">Detalle</th></tr>
+                </thead>
+                <tbody>
+                  {webhookData.deliveries.slice(0, 12).map((delivery) => (
+                    <tr key={`${delivery.id}-${delivery.attempt}-${delivery.createdAt}`}>
+                      <td className="whitespace-nowrap text-[10.5px] text-mist-500">{timeAgo(delivery.createdAt)}</td>
+                      <td className="font-mono text-[10.5px] text-mist-300">{delivery.event}</td>
+                      <td>
+                        <span className={cn('chip', delivery.status === 'success' ? 'border-emerald-400/30 text-emerald-300' : 'border-rose-400/30 text-rose-300')}>
+                          {delivery.status === 'success' ? `OK ${delivery.statusCode ?? ''}` : `Falló ${delivery.statusCode ?? ''}`}
+                        </span>
+                      </td>
+                      <td className="hidden max-w-[280px] truncate text-[10.5px] text-mist-500 sm:table-cell">{delivery.error ?? `${delivery.durationMs} ms · intento ${delivery.attempt}`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </Panel>
+
+      <Panel
+        title="Consumo del asistente IA"
+        eyebrow="Control de cuotas y costo estimado del día"
+        icon={Sparkles}
+        actions={
+          <button type="button" className="btn btn-xs btn-ghost" onClick={() => aiUsageState.reload()} disabled={aiUsageState.loading}>
+            <RefreshCw className={cn('h-3 w-3', aiUsageState.loading && 'animate-spin')} /> Actualizar
+          </button>
+        }
+        bodyClassName="space-y-3"
+      >
+        {aiUsageState.data ? (
+          <>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
+                <div className="label mb-1">Consultas del día</div>
+                <div className="nums text-[16px] font-semibold text-mist-50">{aiUsageState.data.tenantUsage.requests}</div>
+              </div>
+              <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
+                <div className="label mb-1">Respuestas locales</div>
+                <div className="nums text-[16px] font-semibold text-mist-50">{aiUsageState.data.tenantUsage.localAnswers}</div>
+              </div>
+              <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
+                <div className="label mb-1">Tokens</div>
+                <div className="nums text-[16px] font-semibold text-mist-50">{aiUsageState.data.tenantUsage.promptTokens + aiUsageState.data.tenantUsage.completionTokens}</div>
+              </div>
+              <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
+                <div className="label mb-1">Costo estimado</div>
+                <div className="nums text-[16px] font-semibold text-mist-50">${aiUsageState.data.tenantUsage.estimatedCostUsd.toFixed(5)}</div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-mist-500">
+              <span>Fecha: {aiUsageState.data.date}</span>
+              <span>Proveedor: {aiUsageState.data.provider === 'openrouter' ? `OpenRouter · ${aiUsageState.data.model}` : 'Modo local'}</span>
+              <span>Límites: {aiUsageState.data.limits.dailyRequestsPerUser}/usuario · {aiUsageState.data.limits.dailyRequestsPerTenant}/organización</span>
+            </div>
+            {aiUsageState.data.users.length > 0 ? (
+              <div className="overflow-x-auto rounded-lg border border-line">
+                <table className="table-shell">
+                  <thead><tr><th>Usuario</th><th>Consultas</th><th>Locales</th><th className="hidden sm:table-cell">Tokens</th><th>Costo est.</th></tr></thead>
+                  <tbody>
+                    {aiUsageState.data.users.slice(0, 10).map((row) => (
+                      <tr key={row.userId}>
+                        <td><div className="text-[11.5px] font-medium text-mist-100">{row.name}</div><div className="text-[10px] text-mist-500">{row.email}</div></td>
+                        <td className="nums">{row.requests}</td>
+                        <td className="nums">{row.localAnswers}</td>
+                        <td className="nums hidden sm:table-cell">{row.promptTokens + row.completionTokens}</td>
+                        <td className="nums">${row.estimatedCostUsd.toFixed(5)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="text-[11.5px] text-mist-500">Aún no hay consultas del asistente registradas hoy para esta organización.</p>
+            )}
+          </>
+        ) : aiUsageState.loading ? (
+          <LoadingBlock label="Cargando consumo IA" />
+        ) : (
+          <p className="text-[11.5px] text-mist-500">{aiUsageState.error ?? 'Sin datos de consumo.'}</p>
+        )}
       </Panel>
     </div>
   );

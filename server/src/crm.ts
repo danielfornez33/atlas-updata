@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
+import { currentTenantId } from './tenantContext.js';
 
 /* ------------------------------------------------------------------ */
 /* CRM para fuerzas de ventas en campo                                  */
@@ -109,29 +110,62 @@ export interface OwnerOption {
 
 const CRM_FILE = path.join(DATA_DIR, 'crm.json');
 
-function loadStore(): CrmStore {
+function normalizeCrmStore(parsed: Partial<CrmStore> | undefined): CrmStore {
+  return {
+    deals: Array.isArray(parsed?.deals) ? parsed.deals : [],
+    activities: Array.isArray(parsed?.activities) ? parsed.activities : [],
+  };
+}
+
+function loadStore(): Record<string, CrmStore> {
   try {
     if (fs.existsSync(CRM_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(CRM_FILE, 'utf8')) as Partial<CrmStore>;
-      return {
-        deals: Array.isArray(parsed.deals) ? parsed.deals : [],
-        activities: Array.isArray(parsed.activities) ? parsed.activities : [],
+      const parsed = JSON.parse(fs.readFileSync(CRM_FILE, 'utf8')) as Partial<CrmStore> & {
+        tenants?: Record<string, Partial<CrmStore>>;
       };
+      if (parsed.tenants && typeof parsed.tenants === 'object') {
+        const tenants: Record<string, CrmStore> = {};
+        for (const [tenantId, data] of Object.entries(parsed.tenants)) {
+          if (tenantId.trim()) tenants[tenantId] = normalizeCrmStore(data);
+        }
+        return tenants;
+      }
+      return { tnt_default: normalizeCrmStore(parsed) };
     }
   } catch (error) {
     console.warn('[crm] no se pudo leer crm.json, se reinicia:', (error as Error).message);
   }
-  return { deals: [], activities: [] };
+  return { tnt_default: { deals: [], activities: [] } };
 }
 
-let store: CrmStore = loadStore();
+let tenants: Record<string, CrmStore> = loadStore();
+
+function tenantStore(tenantId: string = currentTenantId()): CrmStore {
+  if (!tenants[tenantId]) tenants[tenantId] = { deals: [], activities: [] };
+  return tenants[tenantId];
+}
 
 function persist(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${CRM_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify({ tenants }, null, 2));
   fs.renameSync(tmp, CRM_FILE);
 }
+
+const store = new Proxy({} as CrmStore, {
+  get(_target, prop, receiver) {
+    return Reflect.get(tenantStore(), prop, receiver);
+  },
+  set(_target, prop, value) {
+    return Reflect.set(tenantStore(), prop, value);
+  },
+  ownKeys() {
+    return Reflect.ownKeys(tenantStore());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(tenantStore(), prop);
+  },
+});
 
 function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;

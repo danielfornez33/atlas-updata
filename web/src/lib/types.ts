@@ -687,6 +687,7 @@ export interface AuthUser {
   createdAt: string;
   updatedAt?: string;
   lastLoginAt?: string | null;
+  twoFactorEnabled?: boolean;
 }
 
 export type AdminUser = AuthUser;
@@ -1467,6 +1468,130 @@ export interface ApiKeysResponse {
   tenant: Tenant | null;
   tenants?: Tenant[];
   baseUrl: string;
+}
+
+export type NotificationKind = 'info' | 'success' | 'warning' | 'error';
+
+export interface NotificationRecord {
+  id: string;
+  tenantId: string;
+  userId: string;
+  title: string;
+  message: string;
+  kind: NotificationKind;
+  link: string | null;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface BillingInvoice {
+  id: string;
+  tenantId: string;
+  number: string;
+  planId: string;
+  description: string;
+  amountUsd: number;
+  currency: 'USD';
+  status: 'open' | 'paid' | 'void';
+  issuedAt: string;
+  dueAt: string;
+  paidAt: string | null;
+  paymentId: string | null;
+  createdAt: string;
+}
+
+export interface BillingPayment {
+  id: string;
+  tenantId: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  planId: string;
+  amountUsd: number;
+  method: 'pago_movil' | 'transferencia' | 'zelle' | 'efectivo' | 'otro';
+  reference: string;
+  notes: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reportedBy: string;
+  reportedByName: string;
+  reportedAt: string;
+  reviewedBy: string | null;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  reviewNote: string;
+  tenantName?: string;
+}
+
+export interface PaymentInstruction {
+  method: string;
+  label: string;
+  currency: 'USD' | 'VES';
+  configured: boolean;
+  details: string[];
+}
+
+export interface BillingSummary {
+  tenantId: string;
+  subscription: {
+    tenantId: string;
+    planId: string;
+    status: 'active' | 'trialing' | 'past_due' | 'canceled';
+    autoRenew: boolean;
+    startedAt: string;
+    trialEndsAt: string | null;
+    canceledAt: string | null;
+    updatedAt: string;
+    plan: PlanDef;
+    period: { start: string; end: string };
+  };
+  plans: PlanDef[];
+  invoices: BillingInvoice[];
+  payments: BillingPayment[];
+  instructions: PaymentInstruction[];
+  currency: 'USD';
+  methods: Array<{ id: string; label: string }>;
+  tenant?: Tenant | null;
+  tenants?: Tenant[];
+}
+
+export interface WebhookRecord {
+  id: string;
+  tenantId: string;
+  name: string;
+  url: string;
+  events: string[];
+  active: boolean;
+  secretPreview: string;
+  description: string;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+}
+
+export interface WebhookEventDef {
+  key: string;
+  label: string;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  webhookId: string;
+  tenantId: string;
+  event: string;
+  url: string;
+  status: 'success' | 'failed';
+  statusCode: number | null;
+  error: string | null;
+  durationMs: number;
+  attempt: number;
+  createdAt: string;
+}
+
+export interface WebhooksResponse {
+  webhooks: WebhookRecord[];
+  deliveries: WebhookDelivery[];
+  events: WebhookEventDef[];
+  tenant?: Tenant | null;
+  tenants?: Tenant[];
 }
 
 export interface AiUsageCounters {

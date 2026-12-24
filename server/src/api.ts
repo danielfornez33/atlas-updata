@@ -33,7 +33,14 @@ import * as visitadores from './visitadores.js';
 import * as rates from './rates.js';
 import * as tenants from './tenants.js';
 import * as apiKeys from './apiKeys.js';
+import { runWithTenant } from './tenantContext.js';
+import * as notifications from './notifications.js';
+import * as webhooks from './webhooks.js';
+import * as billing from './billing.js';
+import * as mailer from './mailer.js';
+import { buildOpenApiSpec } from './openapi.js';
 import * as ai from './ai.js';
+import * as aiHistory from './aiHistory.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
@@ -407,12 +414,93 @@ export function createApiRouter(): Router {
     next();
   });
 
+  // Protección CSRF por origen para mutaciones con sesión web (no aplica a API v1 ni push ERP).
+  router.use((req, res, next) => {
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+    if (req.path.startsWith('/v1') || req.path.startsWith('/integrations/') || req.path.startsWith('/auth/')) {
+      return next();
+    }
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
+    if (!origin && !referer) return next();
+    const host = req.get('host') ?? '';
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0]?.trim() || 'http';
+    const allowed = new Set<string>([`${proto}://${host}`, `http://localhost:5173`, `http://127.0.0.1:5173`]);
+    const appUrl = (process.env.APP_PUBLIC_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (appUrl) allowed.add(appUrl);
+    for (const item of (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean)) {
+      allowed.add(item.replace(/\/+$/, ''));
+    }
+    let source = origin;
+    if (!source && referer) {
+      try {
+        source = new URL(referer).origin;
+      } catch {
+        source = '';
+      }
+    }
+    if (source && !allowed.has(source)) {
+      res.status(403).json({ error: 'Origen no permitido para esta operación (protección CSRF).', code: 'CSRF_BLOCKED' });
+      return;
+    }
+    next();
+  });
+
   router.use(auth.attachUser);
 
   /* ------------------------ Autenticación pública ----------------- */
 
   router.get('/health', (_req, res) => {
     res.json({ status: 'ok', time: new Date().toISOString() });
+  });
+
+  router.get('/openapi.json', rateLimit('openapi', 30, 60, 'consultas de documentación'), (_req, res) => {
+    res.json(buildOpenApiSpec());
+  });
+
+  router.get('/docs', rateLimit('api-docs', 30, 60, 'consultas de documentación'), (_req, res) => {
+    res.type('html').send(`<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Updata API · Documentación</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f4f1;--card:#fff;--text:#242322;--muted:#5c5a57;--line:#e2e0dd;--green:#158007;--chip:#eef8eb}
+@media(prefers-color-scheme:dark){:root{--bg:#151617;--card:#202225;--text:#f0f0f0;--muted:#a6a6a6;--line:#30343a;--green:#7dff62;--chip:#20321c}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 'Segoe UI',system-ui,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:28px 16px 60px}h1{margin:0 0 4px;font-size:26px}h2{margin:28px 0 10px;font-size:17px}p{color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-top:14px}
+code{font-family:ui-monospace,Consolas,monospace;font-size:12px}.endpoint{display:grid;grid-template-columns:70px 1fr;gap:10px;padding:10px 0;border-top:1px solid var(--line)}
+.endpoint:first-child{border-top:0}.method{font-family:ui-monospace,monospace;font-weight:700;font-size:11px;padding:3px 6px;border-radius:5px;background:var(--chip);color:var(--green);text-align:center;height:fit-content}
+.path{font-family:ui-monospace,monospace;font-size:12.5px;color:var(--text)}.summary{color:var(--muted);font-size:12px;margin-top:2px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0}.tab{padding:5px 10px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;cursor:pointer;font-size:12px}.tab.active{border-color:var(--green);color:var(--green)}
+input{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--text);font-size:14px}
+a{color:var(--green)}
+</style></head><body><main>
+<h1>Updata API</h1>
+<p>Documentación interactiva básica. La especificación OpenAPI 3.0 está disponible en <a href="/api/openapi.json"><code>/api/openapi.json</code></a>.</p>
+<p><strong>API pública v1:</strong> usa <code>Authorization: Bearer upd_live_…</code> o <code>x-api-key</code>. Las claves se crean en Administración → API para apps.</p>
+<div class="tabs" id="tabs"></div>
+<input id="q" placeholder="Filtrar por ruta o resumen…" aria-label="Filtrar endpoints">
+<div id="app" class="card">Cargando especificación…</div>
+</main><script>
+(async function(){
+  const app=document.getElementById('app'), tabs=document.getElementById('tabs'), q=document.getElementById('q');
+  try{
+    const spec=await (await fetch('/api/openapi.json')).json(); let active='Todas';
+    const groups={}; for(const [path,ops] of Object.entries(spec.paths||{})){for(const [method,op] of Object.entries(ops)){const tag=(op.tags&&op.tags[0])||'General'; (groups[tag]=groups[tag]||[]).push({path,method:method.toUpperCase(),op});}}
+    const tags=['Todas',...Object.keys(groups)];
+    const render=()=>{const term=q.value.trim().toLowerCase(); app.innerHTML=''; tabs.innerHTML='';
+      for(const tag of tags){const b=document.createElement('button'); b.className='tab'+(tag===active?' active':''); b.textContent=tag; b.onclick=()=>{active=tag;render();}; tabs.appendChild(b);}
+      for(const tag of Object.keys(groups)){if(active!=='Todas'&&active!==tag)continue; const h=document.createElement('h2'); h.textContent=tag; app.appendChild(h);
+        for(const e of groups[tag]){const summary=e.op.summary||''; if(term&&!(''+e.method+' '+e.path+' '+summary).toLowerCase().includes(term))continue;
+          const row=document.createElement('div'); row.className='endpoint'; const m=document.createElement('span'); m.className='method'; m.textContent=e.method;
+          const info=document.createElement('div'); const p=document.createElement('div'); p.className='path'; p.textContent=e.path; const s=document.createElement('div'); s.className='summary'; s.textContent=summary; info.appendChild(p); info.appendChild(s); row.appendChild(m); row.appendChild(info); app.appendChild(row);
+        }
+      }
+    };
+    q.addEventListener('input',render); render();
+  }catch(e){app.textContent='No se pudo cargar la especificación OpenAPI.';}
+})();
+</script></body></html>`);
   });
 
   router.post(
@@ -422,11 +510,65 @@ export function createApiRouter(): Router {
       const email = String(req.body?.email ?? '').trim();
       const password = String(req.body?.password ?? '');
       if (!email || !password) throw new workspace.HttpError(422, 'Email y contraseña son obligatorios.');
-      const user = auth.loginUser(email, password);
+      const result = auth.beginLogin(email, password);
+      if (result.requiresTwoFactor) {
+        res.json({
+          requiresTwoFactor: true,
+          challengeToken: result.challengeToken,
+          name: result.name,
+          email: result.email,
+        });
+        return;
+      }
+      const { token, maxAgeSec } = auth.startSession(result.user.id);
+      auth.setSessionCookie(res, token, maxAgeSec);
+      res.json({ user: result.user });
+    }),
+  );
+
+  router.post(
+    '/auth/2fa/verify',
+    rateLimit('2fa-verify', 12, 600, 'verificaciones 2FA'),
+    (req, res) => {
+      const challengeToken = String(req.body?.challengeToken ?? '');
+      const code = String(req.body?.code ?? '');
+      const recoveryCode = req.body?.recoveryCode !== undefined ? String(req.body.recoveryCode) : undefined;
+      const user = auth.verifyTwoFactorLogin(challengeToken, code, recoveryCode);
       const { token, maxAgeSec } = auth.startSession(user.id);
       auth.setSessionCookie(res, token, maxAgeSec);
       res.json({ user });
+    },
+  );
+
+  router.post(
+    '/auth/forgot',
+    rateLimit('forgot-password', 6, 600, 'solicitudes de recuperación'),
+    ah(async (req, res) => {
+      const email = String(req.body?.email ?? '').trim();
+      if (!email) throw new workspace.HttpError(422, 'Indica tu email.');
+      const result = await auth.requestPasswordReset(email);
+      res.json(result);
     }),
+  );
+
+  router.post(
+    '/auth/reset',
+    rateLimit('reset-password', 10, 600, 'restablecimientos de contraseña'),
+    (req, res) => {
+      auth.resetPasswordWithToken(String(req.body?.token ?? ''), String(req.body?.newPassword ?? ''));
+      res.json({ ok: true });
+    },
+  );
+
+  router.post(
+    '/auth/invite/accept',
+    rateLimit('accept-invite', 10, 600, 'activaciones de invitación'),
+    (req, res) => {
+      const user = auth.acceptInvitation(String(req.body?.token ?? ''), String(req.body?.newPassword ?? ''));
+      const { token, maxAgeSec } = auth.startSession(user.id);
+      auth.setSessionCookie(res, token, maxAgeSec);
+      res.json({ user });
+    },
   );
 
   router.get('/auth/me', (req, res) => {
@@ -502,6 +644,7 @@ export function createApiRouter(): Router {
       createdAt: now,
       updatedAt: now,
       lastLoginAt: null,
+      twoFactorEnabled: false,
     };
   }
 
@@ -770,8 +913,50 @@ export function createApiRouter(): Router {
 
   // A partir de aquí todas las rutas requieren sesión activa.
   router.use(auth.requireAuth);
+  // Contexto multi-tenant para todos los módulos durante la petición.
+  router.use((req, _res, next) => {
+    const tenantId = req.apiTenantId || req.user?.tenantId;
+    if (tenantId) {
+      runWithTenant(tenantId, next);
+      return;
+    }
+    next();
+  });
   // Salvaguarda general contra scraping masivo
   router.use(rateLimit('api', 300, 60, 'peticiones por minuto'));
+
+  function notifyTenant(
+    tenantId: string,
+    permission: string,
+    content: { title: string; message: string; kind?: notifications.NotificationKind; link?: string | null },
+  ): void {
+    const recipients = auth
+      .listUsers(tenantId)
+      .filter((user) => user.active && user.permissions.includes(permission))
+      .map((user) => ({ tenantId: user.tenantId, userId: user.id }));
+    notifications.createNotifications(recipients, content);
+  }
+
+  function notifyPlatformSuperadmins(content: {
+    title: string;
+    message: string;
+    kind?: notifications.NotificationKind;
+    link?: string | null;
+  }): void {
+    const recipients = auth
+      .listUsers()
+      .filter((user) => user.active && user.roleId === 'superadmin')
+      .map((user) => ({ tenantId: user.tenantId, userId: user.id }));
+    notifications.createNotifications(recipients, content);
+  }
+
+  function requirePlatformAdmin(req: Request, res: Response, next: NextFunction): void {
+    if (req.user?.roleId !== 'superadmin') {
+      res.status(403).json({ error: 'Solo el superadministrador de la plataforma puede realizar esta acción.', code: 'FORBIDDEN' });
+      return;
+    }
+    next();
+  }
 
   router.post(
     '/auth/password',
@@ -785,6 +970,20 @@ export function createApiRouter(): Router {
       res.json({ user });
     }),
   );
+
+  router.post('/auth/2fa/setup', rateLimit('2fa-setup', 10, 600, 'configuraciones 2FA'), (req, res) => {
+    res.json(auth.startTwoFactorSetup(req.user!.id));
+  });
+
+  router.post('/auth/2fa/enable', rateLimit('2fa-enable', 10, 600, 'activaciones 2FA'), (req, res) => {
+    const result = auth.enableTwoFactor(req.user!.id, String(req.body?.code ?? ''));
+    res.json({ user: result.user, recoveryCodes: result.recoveryCodes });
+  });
+
+  router.post('/auth/2fa/disable', rateLimit('2fa-disable', 10, 600, 'desactivaciones 2FA'), (req, res) => {
+    const user = auth.disableTwoFactor(req.user!.id, String(req.body?.credential ?? ''));
+    res.json({ user });
+  });
 
   /* ---------------------------- Sistema --------------------------- */
 
@@ -802,6 +1001,30 @@ export function createApiRouter(): Router {
       upstream: upstreamStats(),
       catalog: catalogInfo(),
     });
+  });
+
+  /* --------------------- Centro de notificaciones ------------------ */
+
+  router.get('/notifications', (req, res) => {
+    const tenantId = req.user!.tenantId;
+    const items = notifications.listNotifications(tenantId, req.user!.id, intParam(req.query.limit, 30, 1, 100));
+    res.json({ items, unread: notifications.unreadNotificationCount(tenantId, req.user!.id) });
+  });
+
+  router.post('/notifications/read-all', (req, res) => {
+    const changed = notifications.markAllNotificationsRead(req.user!.tenantId, req.user!.id);
+    res.json({ ok: true, changed, unread: 0 });
+  });
+
+  router.post('/notifications/:id/read', (req, res) => {
+    const item = notifications.markNotificationRead(req.user!.tenantId, req.user!.id, String(req.params.id));
+    if (!item) throw new workspace.HttpError(404, 'Notificación no encontrada.');
+    res.json({ item, unread: notifications.unreadNotificationCount(req.user!.tenantId, req.user!.id) });
+  });
+
+  router.delete('/notifications', (req, res) => {
+    notifications.clearNotifications(req.user!.tenantId, req.user!.id);
+    res.json({ ok: true });
   });
 
   /* ----------------------- Tasas oficiales BCV -------------------- */
@@ -1162,6 +1385,21 @@ export function createApiRouter(): Router {
     const user = auth.createUser(body, req.user!);
     res.status(201).json({ user });
   });
+  router.post('/admin/users/invite', canManageUsers, ah(async (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const body: Record<string, unknown> = { ...((req.body ?? {}) as Record<string, unknown>), tenantId };
+    if (String(body.roleId ?? '') === 'vendedor' && body.active !== false) {
+      commerce.assertVendedorSeat(activeSellerCount(tenantId) + 1, tenantId);
+    }
+    const result = await auth.inviteUser(body, req.user!);
+    void webhooks.dispatchEvent(tenantId, 'user.invited', {
+      userId: result.user.id,
+      email: result.user.email,
+      roleId: result.user.roleId,
+    });
+    res.status(201).json(result);
+  }));
+
   router.patch('/admin/users/:id', canManageUsers, (req, res) => {
     const targetId = String(req.params.id);
     const target = auth.listUsers().find((user) => user.id === targetId);
@@ -1260,6 +1498,11 @@ export function createApiRouter(): Router {
       'api_key.create',
       `Clave de API «${created.record.name}» creada (${created.record.preview}) con ${created.record.scopes.length} permiso(s)`,
     );
+    void webhooks.dispatchEvent(tenantId, 'api_key.created', {
+      id: created.record.id,
+      name: created.record.name,
+      scopes: created.record.scopes,
+    });
     res.status(201).json({ key: created.key, record: created.record });
   });
 
@@ -1277,6 +1520,9 @@ export function createApiRouter(): Router {
       'api_key.update',
       `Clave de API «${record.name}» actualizada (${record.active ? 'activa' : 'revocada'}, ${record.scopes.length} permiso(s))`,
     );
+    if (!record.active) {
+      void webhooks.dispatchEvent(tenantId, 'api_key.revoked', { id: record.id, name: record.name });
+    }
     res.json({ record });
   });
 
@@ -1296,8 +1542,13 @@ export function createApiRouter(): Router {
 
   router.delete('/admin/api-keys/:id', canManageApiKeys, (req, res) => {
     const tenantId = selectedTenantId(req, { allowBody: true });
+    const existing = apiKeys.listApiKeys(tenantId).find((item) => item.id === String(req.params.id));
     apiKeys.deleteApiKey(tenantId, String(req.params.id));
-    auth.recordAudit(req.user!, 'api_key.delete', `Clave de API eliminada (${String(req.params.id)})`);
+    auth.recordAudit(req.user!, 'api_key.delete', `Clave de API eliminada (${existing?.name ?? String(req.params.id)})`);
+    void webhooks.dispatchEvent(tenantId, 'api_key.revoked', {
+      id: String(req.params.id),
+      name: existing?.name ?? String(req.params.id),
+    });
     res.json({ ok: true });
   });
 
@@ -1583,6 +1834,23 @@ export function createApiRouter(): Router {
     res.json(ai.getAiStatus(req.user!.tenantId, req.user!.id));
   });
 
+  router.get('/ai/history', canUseAi, (req, res) => {
+    res.json({ messages: aiHistory.getAiHistory(req.user!.tenantId, req.user!.id) });
+  });
+
+  router.delete('/ai/history', canUseAi, (req, res) => {
+    aiHistory.clearAiHistory(req.user!.tenantId, req.user!.id);
+    res.json({ ok: true });
+  });
+
+  const canViewAiUsage = auth.requireAnyPermission(['admin.integrations.view', 'admin.integrations.manage', 'admin.billing.view']);
+
+  router.get('/admin/ai/usage', canViewAiUsage, (req, res) => {
+    const tenantId = selectedTenantId(req);
+    const users = auth.listUsers(tenantId).map((user) => ({ id: user.id, name: user.name, email: user.email }));
+    res.json({ ...ai.getAiUsageReport(tenantId, users), tenant: tenants.getTenant(tenantId) });
+  });
+
   router.post(
     '/ai/chat',
     canUseAi,
@@ -1597,6 +1865,17 @@ export function createApiRouter(): Router {
         context,
         canSeeErp,
       });
+      const questionText = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+      if (questionText) {
+        aiHistory.appendAiExchange({
+          tenantId: req.user!.tenantId,
+          userId: req.user!.id,
+          question: questionText,
+          answer: result.answer,
+          provider: result.provider,
+          model: result.model,
+        });
+      }
       res.json(result);
     }),
   );
@@ -1796,6 +2075,148 @@ export function createApiRouter(): Router {
     const costs = commerce.updateCosts((req.body ?? {}) as Record<string, unknown>, req.user!.name, tenantId);
     auth.recordAudit(req.user!, 'credits.costs', `Tarifas de datos actualizadas`);
     res.json({ costs });
+  });
+
+  /* ------------------- Facturación de la organización -------------- */
+
+  router.get('/billing/summary', canViewBilling, (req, res) => {
+    const tenantId = selectedTenantId(req);
+    const summary = billing.getBillingSummary(tenantId);
+    const tenant = tenants.getTenant(tenantId);
+    res.json({
+      ...summary,
+      tenant,
+      tenants: req.user!.roleId === 'superadmin' ? tenants.listTenants() : undefined,
+      methods: billing.BILLING_METHODS,
+    });
+  });
+
+  router.post('/billing/change-plan', canManageBilling, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const result = billing.requestPlanChange(tenantId, req.body?.planId, { name: req.user!.name });
+    if (!result.reused) {
+      auth.recordAudit(
+        req.user!,
+        'billing.invoice_create',
+        `Factura ${result.invoice.number} creada: ${result.invoice.description} por USD ${result.invoice.amountUsd.toFixed(2)}`,
+      );
+      void webhooks.dispatchEvent(tenantId, 'invoice.created', { invoice: result.invoice });
+      notifyTenant(tenantId, 'admin.billing.view', {
+        title: 'Nueva factura disponible',
+        message: `${result.invoice.number}: ${result.invoice.description} · USD ${result.invoice.amountUsd.toFixed(2)}. Vence ${result.invoice.dueAt.slice(0, 10)}.`,
+        kind: 'info',
+        link: '/admin?tab=billing',
+      });
+    }
+    res.status(result.reused ? 200 : 201).json({ ...result, summary: billing.getBillingSummary(tenantId) });
+  });
+
+  router.post('/billing/invoices/:invoiceId/payments', canManageBilling, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const result = billing.reportPayment(
+      tenantId,
+      String(req.params.invoiceId),
+      (req.body ?? {}) as Record<string, unknown>,
+      { id: req.user!.id, name: req.user!.name },
+    );
+    const tenant = tenants.getTenant(tenantId);
+    auth.recordAudit(
+      req.user!,
+      'billing.payment_report',
+      `Pago reportado para factura ${result.invoice.number}: USD ${result.invoice.amountUsd.toFixed(2)} · ${result.payment.method} · ref ${result.payment.reference}`,
+    );
+    notifyPlatformSuperadmins({
+      title: 'Pago pendiente por revisar',
+      message: `${tenant?.name ?? tenantId} reportó pago de USD ${result.invoice.amountUsd.toFixed(2)} (${result.payment.method}, ref ${result.payment.reference}) para la factura ${result.invoice.number}.`,
+      kind: 'warning',
+      link: '/admin?tab=billing',
+    });
+    void webhooks.dispatchEvent(tenantId, 'payment.reported', { payment: result.payment, invoice: result.invoice });
+    res.status(201).json({ ...result, summary: billing.getBillingSummary(tenantId) });
+  });
+
+  router.post('/billing/invoices/:invoiceId/void', canManageBilling, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const invoice = billing.voidInvoice(tenantId, String(req.params.invoiceId));
+    auth.recordAudit(req.user!, 'billing.invoice_void', `Factura ${invoice.number} anulada`);
+    res.json({ invoice, summary: billing.getBillingSummary(tenantId) });
+  });
+
+  router.patch('/billing/subscription', canManageBilling, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const autoRenew = Boolean(req.body?.autoRenew);
+    const subscription = billing.setAutoRenew(tenantId, autoRenew);
+    auth.recordAudit(
+      req.user!,
+      'billing.subscription',
+      autoRenew ? 'Renovación automática activada' : 'Renovación automática cancelada',
+    );
+    res.json({ subscription, summary: billing.getBillingSummary(tenantId) });
+  });
+
+  router.get('/admin/billing/payments', requirePlatformAdmin, (req, res) => {
+    const tenantFilter = firstString(req.query.tenantId)?.trim() || undefined;
+    const status = firstString(req.query.status)?.trim() || 'all';
+    const payments = billing.listPlatformPayments({ tenantId: tenantFilter, status }).map((payment) => ({
+      ...payment,
+      tenantName: tenants.getTenant(payment.tenantId)?.name ?? payment.tenantId,
+    }));
+    res.json({
+      payments,
+      tenants: tenants.listTenants(),
+      methods: billing.BILLING_METHODS,
+      pendingCount: payments.filter((payment) => payment.status === 'pending').length,
+    });
+  });
+
+  function notifyBillingPeople(tenantId: string, extraUserId: string, content: Parameters<typeof notifications.createNotifications>[1], kindLink = '/admin?tab=billing') {
+    const recipients = new Map<string, { tenantId: string; userId: string }>();
+    for (const user of auth.listUsers(tenantId)) {
+      if (!user.active) continue;
+      if (user.permissions.includes('admin.billing.view') || user.id === extraUserId) {
+        recipients.set(user.id, { tenantId: user.tenantId, userId: user.id });
+      }
+    }
+    if (extraUserId && !recipients.has(extraUserId)) {
+      const extra = auth.listUsers().find((user) => user.id === extraUserId);
+      if (extra) recipients.set(extra.id, { tenantId: extra.tenantId, userId: extra.id });
+    }
+    notifications.createNotifications([...recipients.values()], { ...content, link: content.link ?? kindLink });
+  }
+
+  router.post('/admin/billing/payments/:id/approve', requirePlatformAdmin, (req, res) => {
+    const note = String(req.body?.note ?? '').trim().slice(0, 300);
+    const result = billing.approvePayment(String(req.params.id), { name: req.user!.name }, note);
+    const tenant = tenants.getTenant(result.payment.tenantId);
+    auth.recordAudit(
+      req.user!,
+      'billing.payment_approve',
+      `Pago ${result.payment.id} aprobado · ${tenant?.name ?? result.payment.tenantId} · factura ${result.invoice.number} · USD ${result.invoice.amountUsd.toFixed(2)} · plan ${result.subscription.plan.name}`,
+    );
+    notifyBillingPeople(result.payment.tenantId, result.payment.reportedBy, {
+      title: 'Pago aprobado',
+      message: `Se aprobó tu pago de USD ${result.invoice.amountUsd.toFixed(2)} (factura ${result.invoice.number}). Plan activo: ${result.subscription.plan.name}.`,
+      kind: 'success',
+    });
+    void webhooks.dispatchEvent(result.payment.tenantId, 'payment.approved', {
+      payment: result.payment,
+      invoice: result.invoice,
+      subscription: result.subscription,
+    });
+    res.json(result);
+  });
+
+  router.post('/admin/billing/payments/:id/reject', requirePlatformAdmin, (req, res) => {
+    const note = String(req.body?.note ?? '').trim().slice(0, 300);
+    const payment = billing.rejectPayment(String(req.params.id), { name: req.user!.name }, note);
+    auth.recordAudit(req.user!, 'billing.payment_reject', `Pago ${payment.id} rechazado: ${note || 'sin nota'}`);
+    notifyBillingPeople(payment.tenantId, payment.reportedBy, {
+      title: 'Pago rechazado',
+      message: `El pago de la factura ${payment.invoiceNumber} fue rechazado.${note ? ` Motivo: ${note}` : ' Revisa los datos y reporta nuevamente.'}`,
+      kind: 'error',
+    });
+    void webhooks.dispatchEvent(payment.tenantId, 'payment.rejected', { payment });
+    res.json({ payment });
   });
 
 
@@ -3148,19 +3569,153 @@ export function createApiRouter(): Router {
           'integration.connector_sync',
           `Conector ${connectorDisplayName(connectorId)} sincronizado (${result.version}): ${result.counts.cuentas} cuentas, ${result.counts.pedidos} pedidos`,
         );
+        void webhooks.dispatchEvent(tenantId, 'erp.sync.ok', {
+          connector: connectorId,
+          connectorName: connectorDisplayName(connectorId),
+          version: result.version,
+          counts: result.counts,
+        });
         res.json({ ...result, status: erpAdminPayload(req, tenantId) });
       } catch (error) {
+        const message = error instanceof Error ? error.message : 'error';
         auth.recordAudit(
           req.user!,
           'integration.connector_sync_error',
-          `Conector ${connectorDisplayName(connectorId)} falló: ${error instanceof Error ? error.message.slice(0, 180) : 'error'}`,
+          `Conector ${connectorDisplayName(connectorId)} falló: ${message.slice(0, 180)}`,
         );
+        void webhooks.dispatchEvent(tenantId, 'erp.sync.error', {
+          connector: connectorId,
+          connectorName: connectorDisplayName(connectorId),
+          error: message.slice(0, 400),
+        });
+        notifyTenant(tenantId, 'admin.integrations.view', {
+          title: `Error de sincronización ${connectorDisplayName(connectorId)}`,
+          message: message.slice(0, 240),
+          kind: 'error',
+          link: '/admin?tab=integrations',
+        });
         throw error;
       }
     }),
   );
 
 
+
+  router.post(
+    '/admin/integrations/erp/sync-all',
+    canManageErp,
+    rateLimit('erp-sync-all', 6, 60, 'sincronizaciones completas ERP'),
+    ah(async (req, res) => {
+      const tenantId = selectedTenantId(req, { allowBody: true });
+      const connections = erp.listConnections(tenantId);
+      const results: Array<{
+        connector: string;
+        name: string;
+        ok: boolean;
+        version?: string;
+        counts?: Record<string, number>;
+        warnings?: number;
+        error?: string;
+      }> = [];
+      for (const [connectorId, connection] of Object.entries(connections)) {
+        if (!connection?.configured) continue;
+        try {
+          const result = await erp.syncConnection(tenantId, connectorId);
+          results.push({
+            connector: connectorId,
+            name: connectorDisplayName(connectorId),
+            ok: true,
+            version: result.version,
+            counts: result.counts,
+            warnings: result.warnings.length,
+          });
+          void webhooks.dispatchEvent(tenantId, 'erp.sync.ok', {
+            connector: connectorId,
+            connectorName: connectorDisplayName(connectorId),
+            version: result.version,
+            counts: result.counts,
+            manual: 'sync-all',
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'error';
+          results.push({ connector: connectorId, name: connectorDisplayName(connectorId), ok: false, error: message });
+          void webhooks.dispatchEvent(tenantId, 'erp.sync.error', {
+            connector: connectorId,
+            connectorName: connectorDisplayName(connectorId),
+            error: message.slice(0, 400),
+          });
+        }
+      }
+      auth.recordAudit(
+        req.user!,
+        'integration.sync_all',
+        `Sincronización completa: ${results.filter((item) => item.ok).length} exitosa(s) de ${results.length} conector(es)`,
+      );
+      res.json({
+        ok: results.every((item) => item.ok),
+        results,
+        status: erpAdminPayload(req, tenantId),
+      });
+    }),
+  );
+
+  /* -------------------------- Webhooks salientes ------------------- */
+
+  router.get('/admin/webhooks', canViewErpStatus, (req, res) => {
+    const tenantId = selectedTenantId(req);
+    const webhookId = firstString(req.query.webhookId)?.trim();
+    res.json({
+      webhooks: webhooks.listWebhooks(tenantId),
+      deliveries: webhooks.listDeliveries(tenantId, webhookId, 50),
+      events: webhooks.WEBHOOK_EVENTS,
+      tenant: tenants.getTenant(tenantId),
+      tenants: req.user!.roleId === 'superadmin' ? tenants.listTenants() : undefined,
+    });
+  });
+
+  router.post('/admin/webhooks', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const created = webhooks.createWebhook(
+      tenantId,
+      { name: body.name, url: body.url, events: body.events, description: body.description, active: body.active },
+      { id: req.user!.id, name: req.user!.name },
+    );
+    auth.recordAudit(req.user!, 'webhook.create', `Webhook «${created.webhook.name}» creado: ${created.webhook.url}`);
+    res.status(201).json(created);
+  });
+
+  router.patch('/admin/webhooks/:id', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const webhook = webhooks.updateWebhook(tenantId, String(req.params.id), (req.body ?? {}) as Record<string, unknown>);
+    auth.recordAudit(req.user!, 'webhook.update', `Webhook «${webhook.name}» actualizado`);
+    res.json({ webhook });
+  });
+
+  router.delete('/admin/webhooks/:id', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    webhooks.deleteWebhook(tenantId, String(req.params.id));
+    auth.recordAudit(req.user!, 'webhook.delete', `Webhook eliminado (${String(req.params.id)})`);
+    res.json({ ok: true });
+  });
+
+  router.post('/admin/webhooks/:id/rotate-secret', canManageErp, (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const rotated = webhooks.rotateWebhookSecret(tenantId, String(req.params.id));
+    auth.recordAudit(req.user!, 'webhook.rotate', `Secreto del webhook «${rotated.webhook.name}» rotado`);
+    res.json(rotated);
+  });
+
+  router.post('/admin/webhooks/:id/test', canManageErp, ah(async (req, res) => {
+    const tenantId = selectedTenantId(req, { allowBody: true });
+    const delivery = await webhooks.testWebhook(tenantId, String(req.params.id));
+    auth.recordAudit(
+      req.user!,
+      'webhook.test',
+      `Prueba de webhook ${String(req.params.id)}: ${delivery.status === 'success' ? 'entregado' : `falló (${delivery.error ?? delivery.statusCode})`}`,
+    );
+    res.json({ delivery });
+  }));
 
   /* ---------------------- Visitadores médicos ----------------------- */
 

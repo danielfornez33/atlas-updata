@@ -59,6 +59,17 @@ Extras transversales:
   (`viewport-fit=cover` y `env(safe-area-inset-*)`), aviso de modo sin conexión, inputs sin zoom en iOS y tablas desplazables.
 - **API pública v1 para otras aplicaciones**: claves por organización (`upd_live_…`) con permisos granulares, hash SHA-256,
   rate limit por clave, cartera de contactos protegida por créditos y endpoints REST JSON documentados en Administración → API para apps.
+- **Aislamiento multi-tenant completo**: usuarios, créditos, ERP, API keys, CRM, Ruta de campo, listas, watchlist y reglas quedan
+  separados por organización (`tenantContext` + almacenes `{ tenants: { … } }`), con migración automática del formato anterior.
+- **Seguridad de cuentas**: recuperación de contraseña por correo, invitaciones con activación, 2FA TOTP con códigos de recuperación,
+  bloqueo temporal tras 5 intentos fallidos, verificación de origen CSRF, cabeceras CSP/HSTS/X-Frame-Options y sesiones revocables.
+- **Facturación SaaS**: suscripción por plan, facturas, reporte de pagos (Pago Móvil, transferencia, Zelle, efectivo), aprobación o
+  rechazo por el superadministrador, recarga automática de ciclo/plan y renovación automática configurable.
+- **Notificaciones y webhooks**: campana de notificaciones por usuario, eventos de facturación/ERP/API claves y webhooks salientes
+  firmados con HMAC-SHA256 (`X-Updata-Signature`), con reintentos y bitácora de entregas.
+- **Documentación API**: OpenAPI 3.0 en `/api/openapi.json` y visor básico en `/api/docs`.
+- **Operación**: sincronización ERP automática programable (`ERP_AUTO_SYNC_MINUTES`), Dockerfile, docker-compose, scripts de
+  respaldo/restauración y registro de consumo/costo del asistente IA por usuario.
 - **Asistente IA económico**: botón flotante en la esquina inferior derecha del panel que abre un chat en lenguaje natural con OpenRouter y modelos de bajo costo (por defecto
   `google/gemini-2.0-flash-lite-001`), sin modelos de última generación; si no hay clave o OpenRouter falla, responde en
   modo local determinista con costo $0. Incluye límites diarios por usuario/organización, tope de tokens de salida,
@@ -73,6 +84,14 @@ atlas-updata/
 ├─ server/                  BFF Express + TypeScript (tsx)
 │  ├─ src/apiKeys.ts        API pública v1: claves por organización, scopes, hash SHA-256 y rate limit
 │  ├─ src/ai.ts             Asistente IA económico: OpenRouter, respaldo local, cuotas, tokens y costo estimado
+│  ├─ src/aiHistory.ts      Historial de conversaciones IA por organización y usuario
+│  ├─ src/tenantContext.ts  Contexto asíncrono de organización para aislar todos los módulos
+│  ├─ src/mailer.ts         Correo transaccional SMTP o bandeja local (mail_outbox.json)
+│  ├─ src/notifications.ts  Centro de notificaciones por usuario y organización
+│  ├─ src/billing.ts        Facturación SaaS: suscripción, facturas y pagos manuales
+│  ├─ src/webhooks.ts       Webhooks salientes con firma HMAC y registro de entregas
+│  ├─ src/openapi.ts        Especificación OpenAPI 3.0 de la API
+│  ├─ src/scheduler.ts      Sincronización automática programada de conectores ERP
 │  ├─ src/source.ts         Cliente HTTP, caché TTL con deduplicación, reintentos y concurrencia
 │  ├─ src/catalog.ts        Sincronización y búsqueda del catálogo (32.882 entidades)
 │  ├─ src/localize.ts       Capa de vocabulario neutro (claves y textos)
@@ -186,8 +205,10 @@ pertenecen a la organización inicial **Droguería Vitalclinic** (`tnt_default`)
 ($49/mes, 250 créditos compartidos y hasta 8 vendedores); los vendedores no pagan ni tienen plan individual. Para restablecer
 el estado inicial de usuarios, roles, créditos, CRM, campo, organizaciones, integración ERP y auditoría: detén el servidor,
 elimina `server/data/auth.json`, `server/data/commerce.json`, `server/data/crm.json`, `server/data/field.json`,
-`server/data/erp.json`, `server/data/tenants.json`, `server/data/api_keys.json`, `server/data/ai_usage.json` y
-`server/data/.integration-secret` (junto con la carpeta `server/data/uploads/`), y vuelve a iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
+`server/data/erp.json`, `server/data/tenants.json`, `server/data/api_keys.json`, `server/data/ai_usage.json`,
+`server/data/ai_chats.json`, `server/data/billing.json`, `server/data/notifications.json`, `server/data/webhooks.json`,
+`server/data/mail_outbox.json` y `server/data/.integration-secret` (junto con la carpeta `server/data/uploads/`), y vuelve a
+iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
 su usuario, las listas compartidas, sus rutas y sus visitas. El snapshot ERP de demostración se regenera automáticamente al
 primer acceso.
 
@@ -516,6 +537,63 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 - **Endpoints web**: `GET /api/ai/status` (proveedor, modelo, límites y consumo del día) y `POST /api/ai/chat`
   (`{ question, history }`). El historial solo acepta mensajes `user`/`assistant` y se recorta en el servidor.
 
+## Seguridad, facturación, webhooks y operación
+
+### Cuentas y seguridad
+
+- **Recuperación de contraseña**: `POST /api/auth/forgot` genera un enlace de un solo uso (30 min) y lo envía por SMTP o lo
+  guarda en `server/data/mail_outbox.json`. En desarrollo sin SMTP devuelve `devResetUrl` para poder probar el flujo; en
+  producción solo se envía por correo. `POST /api/auth/reset` cambia la contraseña y revoca sesiones activas.
+- **Invitaciones**: `POST /api/admin/users/invite` crea el usuario pendiente de activación y envía un enlace (7 días); el
+  usuario define su contraseña en `/activar?token=…` (`POST /api/auth/invite/accept`). La UI de Administración → Usuarios
+  incluye «Invitar usuario».
+- **2FA TOTP**: desde el menú de usuario → «Verificación en dos pasos» se genera una clave para Google Authenticator/Authy,
+  se confirma con un código de 6 dígitos y se muestran 10 códigos de recuperación una sola vez. El login devuelve un desafío
+  y `POST /api/auth/2fa/verify` valida el código TOTP o un código de recuperación antes de crear la sesión.
+- **Bloqueo por intentos**: tras 5 intentos fallidos la cuenta se bloquea 15 minutos (`HTTP 423`).
+- **CSRF y cabeceras**: las mutaciones con sesión web validan `Origin`/`Referer` (`ALLOWED_ORIGINS` y `APP_PUBLIC_URL`);
+  todas las respuestas llevan CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options`, `Referrer-Policy`,
+  `Permissions-Policy` y HSTS en producción.
+- **Correo**: configura `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM` y `APP_PUBLIC_URL`. Sin SMTP los
+  correos quedan en la bandeja local (`server/data/mail_outbox.json`) sin bloquear el flujo.
+
+### Facturación y cobros manuales
+
+- `GET /api/billing/summary`: plan vigente, período, facturas, pagos, métodos e instrucciones de cobro configurables por
+  variables (`BILLING_PAGO_MOVIL`, `BILLING_TRANSFERENCIA`, `BILLING_ZELLE`, separadas por `|`).
+- `POST /api/billing/change-plan`: genera factura de cambio o renovación (evita duplicar una factura abierta del mismo plan).
+- `POST /api/billing/invoices/:id/payments`: reporta el pago con método, referencia y notas; queda pendiente de revisión y
+  notifica a los superadministradores.
+- `GET /api/admin/billing/payments` y `POST /api/admin/billing/payments/:id/approve|reject`: solo superadministrador.
+  Al aprobar se marca la factura pagada, se activa el plan contratado, se reinicia el ciclo/consumo de la bolsa compartida y
+  se emiten notificaciones y webhooks.
+- `PATCH /api/billing/subscription`: activa o cancela la renovación automática; `POST /api/billing/invoices/:id/void` anula
+  una factura abierta. La UI está en **Administración → Facturación**.
+
+### Notificaciones y webhooks
+
+- **Notificaciones** (`/api/notifications`, `read-all`, `/:id/read`): campana en la barra superior con contador, lectura y
+  enlaces directos. Se generan por facturas, pagos aprobados/rechazados y fallos de sincronización ERP.
+- **Webhooks** (`GET/POST /api/admin/webhooks`, `PATCH/DELETE /api/admin/webhooks/:id`, `/:id/test`, `/:id/rotate-secret`):
+  suscripción por eventos (`invoice.created`, `payment.reported`, `payment.approved`, `payment.rejected`, `erp.sync.ok`,
+  `erp.sync.error`, `user.invited`, `api_key.created`, `api_key.revoked`), secreto cifrado con AES-GCM y mostrado una vez,
+  firma HMAC-SHA256 en `X-Updata-Signature`, reintentos (3) y registro de entregas visible en **Administración → API para apps**.
+- **OpenAPI**: `GET /api/openapi.json` y visor navegable en `GET /api/docs`.
+
+### Sincronización ERP automática y operación
+
+- **Auto-sync**: `ERP_AUTO_SYNC_MINUTES` (0 = desactivado) y `SCHEDULER_TICK_MS` (60 s por defecto). El programador revisa
+  cada tenant y sincroniza los conectores configurados cuyo último intento supere el intervalo; registra fallos en la
+  conexión, notifica a los administradores y emite webhooks. También existe `POST /api/admin/integrations/erp/sync-all`.
+- **Asistente IA**: historial persistente por usuario/tenant (`GET/DELETE /api/ai/history`), consumo y costo diario por
+  organización en `GET /api/admin/ai/usage` y panel de consumo en Administración → API para apps.
+- **Salud y contenedores**: `GET /api/health`. Incluye `Dockerfile`, `docker-compose.yml` (volumen persistente para
+  `server/data`) y scripts `./scripts/backup.sh` / `./scripts/restore.sh` para respaldar y restaurar datos.
+- **Variables de producción**: `APP_PUBLIC_URL`, `COOKIE_SECURE=true`, `TRUST_PROXY=true`, `ALLOWED_ORIGINS`, SMTP y datos
+  de pago. Revisa `.env.example` y `server/.env.example`.
+
+---
+
 ## App de teléfono (PWA) y API pública v1
 
 ### Instalación y experiencia móvil
@@ -716,10 +794,21 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `POST` | `/api/ai/chat` | Pregunta en lenguaje natural al asistente (OpenRouter económico o respaldo local sin costo). |
 | `GET/POST/PATCH/DELETE` | `/api/admin/api-keys`, `/api/admin/api-keys/:id`, `/api/admin/api-keys/:id/rotate` | Gestión de claves de la API pública v1 por organización (`admin.integrations.view/manage`). |
 | `*` | `/api/v1/*` | API pública v1 autenticada con `Authorization: Bearer upd_live_…` o `x-api-key`, con scopes por clave y datos aislados por organización. |
-| `POST` | `/api/auth/login` | Inicia sesión y crea la cookie de sesión. |
+| `POST` | `/api/auth/login` | Inicia sesión (o devuelve desafío 2FA) y crea la cookie de sesión. |
+| `POST` | `/api/auth/2fa/verify` | Verifica código TOTP o de recuperación y crea la sesión. |
+| `POST` | `/api/auth/forgot`, `/auth/reset` | Solicita enlace de recuperación y restablece contraseña con token. |
+| `POST` | `/api/auth/invite/accept` | Activa una invitación y define la contraseña. |
 | `GET` | `/api/auth/me` | Devuelve el usuario autenticado y sus permisos efectivos. |
 | `POST` | `/api/auth/logout` | Cierra la sesión activa. |
 | `POST` | `/api/auth/password` | Cambio de contraseña del usuario autenticado. |
+| `POST` | `/api/auth/2fa/setup`, `/2fa/enable`, `/2fa/disable` | Configurar, activar o desactivar verificación en dos pasos TOTP. |
+| `GET` | `/api/notifications` y `POST /api/notifications/read-all`, `/:id/read` | Centro de notificaciones del usuario. |
+| `GET` | `/api/billing/summary`, `/billing/change-plan`, `/billing/invoices/:id/payments`, `/billing/subscription` | Suscripción, facturas y reporte de pagos de la organización (`admin.billing.view/manage`). |
+| `GET/POST` | `/api/admin/billing/payments` y `/:id/approve`, `/:id/reject` | Revisión de pagos por el superadministrador. |
+| `GET/POST/PATCH/DELETE` | `/api/admin/webhooks`, `/:id/test`, `/:id/rotate-secret` | Webhooks salientes firmados y bitácora de entregas (`admin.integrations.view/manage`). |
+| `GET` | `/api/openapi.json`, `/api/docs` | Especificación OpenAPI 3.0 y documentación navegable. |
+| `GET/DELETE` | `/api/ai/history`, `/api/admin/ai/usage` | Historial IA del usuario y reporte de consumo/costo por organización. |
+| `POST` | `/api/admin/integrations/erp/sync-all` | Sincroniza todos los conectores configurados del tenant activo. |
 | `GET/POST/PATCH/DELETE` | `/api/admin/users` | Listado y gestión de usuarios (permisos `admin.users.view` / `admin.users.manage`). |
 | `GET/PATCH` | `/api/admin/roles` | Matriz de roles y edición de permisos (`admin.roles.manage`). |
 | `GET` | `/api/admin/audit` | Registro de actividad reciente (`admin.audit.view`). |

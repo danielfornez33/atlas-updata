@@ -304,6 +304,38 @@ function currentUsage(tenantId: string, userId: string): AiUsageSnapshot {
   };
 }
 
+export interface AiUsageUserRow extends AiUsageCounters {
+  userId: string;
+  name: string;
+  email: string;
+}
+
+export function getAiUsageReport(tenantId: string, users: Array<{ id: string; name: string; email: string }>) {
+  const cfg = getAiConfig();
+  const day = dayEntry(todayKey());
+  const tenant = { ...emptyCounters(), ...(day.byTenant[tenantId] ?? {}) };
+  const userRows: AiUsageUserRow[] = users
+    .map((user) => ({
+      userId: user.id,
+      name: user.name,
+      email: user.email,
+      ...emptyCounters(),
+      ...(day.byUser[user.id] ?? {}),
+    }))
+    .filter((row) => row.requests > 0)
+    .sort((a, b) => b.requests - a.requests);
+  const recent = day.recent.filter((item) => item.tenantId === tenantId).slice(0, 30);
+  return {
+    date: todayKey(),
+    provider: cfg.openRouterEnabled ? 'openrouter' : 'local',
+    model: cfg.openRouterEnabled ? cfg.model : 'local',
+    limits: cfg.limits,
+    tenantUsage: tenant,
+    users: userRows,
+    recent,
+  };
+}
+
 export function getAiStatus(tenantId: string, userId: string): AiStatus {
   const cfg = getAiConfig();
   const provider: AiProvider = cfg.openRouterEnabled ? 'openrouter' : 'local';

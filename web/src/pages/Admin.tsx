@@ -4,6 +4,7 @@ import {
   Activity,
   Check,
   Coins,
+  CreditCard,
   Lock,
   Pencil,
   Plug,
@@ -26,6 +27,7 @@ import type { AdminUser, AuditEntry, PermissionDef, RoleDef, RolesResponse } fro
 import { AdminCredits } from '../components/AdminCredits';
 import { AdminIntegrations } from '../components/AdminIntegrations';
 import { AdminApi } from '../components/AdminApi';
+import { AdminBilling } from '../components/AdminBilling';
 import {
   Badge,
   EmptyState,
@@ -37,7 +39,7 @@ import {
   StatCard,
 } from '../components/ui';
 
-type AdminTab = 'users' | 'roles' | 'audit' | 'credits' | 'integrations' | 'api';
+type AdminTab = 'users' | 'roles' | 'audit' | 'credits' | 'billing' | 'integrations' | 'api';
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -65,9 +67,27 @@ const AUDIT_LABELS: Record<string, string> = {
   'auth.login_blocked': 'Cuenta bloqueada',
   'auth.password_change': 'Cambio de contraseña',
   'user.create': 'Usuario creado',
+  'user.invite': 'Invitación enviada',
+  'user.accepted_invite': 'Invitación aceptada',
   'user.update': 'Usuario actualizado',
   'user.delete': 'Usuario eliminado',
   'role.update': 'Rol actualizado',
+  'auth.password_reset_requested': 'Recuperación de contraseña',
+  'auth.password_reset': 'Contraseña restablecida',
+  'auth.2fa_enabled': '2FA activado',
+  'auth.2fa_disabled': '2FA desactivado',
+  'auth.2fa_failed': 'Código 2FA inválido',
+  'billing.invoice_create': 'Factura creada',
+  'billing.invoice_void': 'Factura anulada',
+  'billing.payment_report': 'Pago reportado',
+  'billing.payment_approve': 'Pago aprobado',
+  'billing.payment_reject': 'Pago rechazado',
+  'billing.subscription': 'Suscripción actualizada',
+  'webhook.create': 'Webhook creado',
+  'webhook.update': 'Webhook actualizado',
+  'webhook.delete': 'Webhook eliminado',
+  'webhook.rotate': 'Secreto de webhook rotado',
+  'webhook.test': 'Prueba de webhook',
   'credits.reveal': 'Datos revelados',
   'credits.plan': 'Plan de créditos',
   'credits.grant': 'Bonificación de créditos',
@@ -136,6 +156,7 @@ export default function AdminPage() {
     if (canViewRoles) list.push({ id: 'roles', label: 'Roles y permisos', icon: ShieldCheck });
     if (canAudit) list.push({ id: 'audit', label: 'Actividad', icon: Activity });
     if (canViewBilling) list.push({ id: 'credits', label: 'Créditos y planes', icon: Coins });
+    if (canViewBilling) list.push({ id: 'billing', label: 'Facturación', icon: CreditCard });
     if (canViewIntegrations) list.push({ id: 'integrations', label: 'Integraciones ERP', icon: Plug });
     if (canViewApiKeys) list.push({ id: 'api', label: 'API para apps', icon: Webhook });
     return list;
@@ -143,7 +164,7 @@ export default function AdminPage() {
 
   const initialTab = (() => {
     const value = searchParams.get('tab');
-    return value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
+    return value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'billing' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
   })();
   const [tabChoice, setTabChoice] = useState<AdminTab | null>(initialTab);
   const activeTab: AdminTab = tabChoice && tabs.some((t) => t.id === tabChoice) ? tabChoice : (tabs[0]?.id ?? 'audit');
@@ -165,6 +186,7 @@ export default function AdminPage() {
   );
 
   const [editorOpen, setEditorOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
   const [editorUser, setEditorUser] = useState<AdminUser | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -227,17 +249,22 @@ export default function AdminPage() {
             <RefreshCw className={cn('h-3.5 w-3.5', (usersState.loading || rolesState.loading) && 'animate-spin')} /> Actualizar
           </button>
           {canManageUsers && activeTab === 'users' && (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={!rolesData}
-              onClick={() => {
-                setEditorUser(null);
-                setEditorOpen(true);
-              }}
-            >
-              <UserPlus className="h-3.5 w-3.5" /> Nuevo usuario
-            </button>
+            <>
+              <button type="button" className="btn btn-sm" disabled={!rolesData} onClick={() => setInviteOpen(true)}>
+                <UserPlus className="h-3.5 w-3.5" /> Invitar usuario
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={!rolesData}
+                onClick={() => {
+                  setEditorUser(null);
+                  setEditorOpen(true);
+                }}
+              >
+                <UserPlus className="h-3.5 w-3.5" /> Nuevo usuario
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -310,8 +337,21 @@ export default function AdminPage() {
       )}
 
       {activeTab === 'credits' && <AdminCredits canManage={canManageBilling} toast={toast} />}
+      {activeTab === 'billing' && <AdminBilling canManage={canManageBilling} toast={toast} />}
       {activeTab === 'integrations' && <AdminIntegrations canManage={canManageIntegrations} toast={toast} />}
       {activeTab === 'api' && <AdminApi canManage={canManageApiKeys} toast={toast} />}
+
+      {inviteOpen && rolesData && (
+        <InviteUserModal
+          roles={rolesData.roles}
+          onClose={() => setInviteOpen(false)}
+          onSaved={() => {
+            reloadAll();
+            toast('Invitación enviada.', 'success');
+          }}
+          toast={toast}
+        />
+      )}
 
       {editorOpen && rolesData && (
         <UserEditorModal
@@ -334,6 +374,113 @@ export default function AdminPage() {
 /* ------------------------------------------------------------------ */
 /* Usuarios                                                            */
 /* ------------------------------------------------------------------ */
+
+function InviteUserModal({
+  roles,
+  onClose,
+  onSaved,
+  toast,
+}: {
+  roles: RoleDef[];
+  onClose: () => void;
+  onSaved: () => void;
+  toast: (message: string, kind?: 'success' | 'error' | 'info' | 'warning') => void;
+}) {
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [roleId, setRoleId] = useState(roles.find((role) => role.id === 'vendedor')?.id ?? roles[0]?.id ?? 'vendedor');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [inviteUrl, setInviteUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [onClose]);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setError(null);
+    if (name.trim().length < 2 || !email.trim()) {
+      setError('Nombre y email son obligatorios.');
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await api.post<{ user: AdminUser; devInviteUrl?: string }>('/admin/users/invite', {
+        name: name.trim(),
+        email: email.trim().toLowerCase(),
+        roleId,
+      });
+      onSaved();
+      if (res.devInviteUrl) {
+        setInviteUrl(res.devInviteUrl);
+      } else {
+        onClose();
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="dialog-overlay fixed inset-0 z-[75] flex items-start justify-center overflow-y-auto px-4 py-[10vh] backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <div role="dialog" aria-modal="true" aria-label="Invitar usuario" className="animate-modal-in panel w-full max-w-md overflow-hidden">
+        <div className="panel-header">
+          <div className="flex items-center gap-3">
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-signal/10 text-signal"><UserPlus className="h-4 w-4" /></span>
+            <div>
+              <div className="text-[11.5px] font-semibold text-signal">Administración de usuarios</div>
+              <h2 className="mt-0.5 text-[14px] font-semibold text-mist-50">Invitar usuario</h2>
+            </div>
+          </div>
+          <button type="button" className="btn btn-xs btn-ghost !px-1.5" onClick={onClose} aria-label="Cerrar"><X className="h-4 w-4" /></button>
+        </div>
+        {inviteUrl ? (
+          <div className="space-y-3 p-4">
+            <div className="rounded-lg border border-emerald-400/35 bg-emerald-400/[0.07] p-3 text-[11.5px] leading-relaxed text-emerald-200">
+              Invitación creada. Como el correo SMTP no está configurado en este entorno, comparte este enlace de activación con el usuario:
+            </div>
+            <code className="block break-all rounded-md border border-line bg-abyss-925 px-3 py-2 font-mono text-[10.5px] text-mist-100">{inviteUrl}</code>
+            <button type="button" className="btn btn-sm btn-primary w-full" onClick={() => { void navigator.clipboard.writeText(inviteUrl); toast('Enlace copiado', 'success'); }}>
+              Copiar enlace de activación
+            </button>
+            <button type="button" className="btn btn-sm w-full" onClick={onClose}>Cerrar</button>
+          </div>
+        ) : (
+          <form onSubmit={(event) => void submit(event)} className="space-y-3.5 p-4">
+            <div>
+              <label htmlFor="invite-name" className="label mb-1.5 block">Nombre completo</label>
+              <input id="invite-name" className="input" value={name} onChange={(event) => setName(event.target.value)} placeholder="Ej.: Ana Torres" autoFocus />
+            </div>
+            <div>
+              <label htmlFor="invite-email" className="label mb-1.5 block">Email</label>
+              <input id="invite-email" type="email" className="input" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="ana@empresa.com" />
+            </div>
+            <div>
+              <label htmlFor="invite-role" className="label mb-1.5 block">Rol</label>
+              <select id="invite-role" className="input" value={roleId} onChange={(event) => setRoleId(event.target.value)}>
+                {roles.map((role) => <option key={role.id} value={role.id}>{role.name}</option>)}
+              </select>
+            </div>
+            {error && <div role="alert" className="rounded-md border border-rose-400/35 bg-rose-400/[0.08] px-3 py-2 text-[11.5px] text-rose-300">{error}</div>}
+            <div className="flex justify-end gap-2 border-t border-line pt-3">
+              <button type="button" className="btn btn-sm" onClick={onClose}>Cancelar</button>
+              <button type="submit" className="btn btn-sm btn-primary" disabled={saving}>
+                {saving ? <Spinner className="h-3.5 w-3.5" /> : <UserPlus className="h-3.5 w-3.5" />} Enviar invitación
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function UsersSection({
   users,

@@ -5,6 +5,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
 import * as tenants from './tenants.js';
+import * as mailer from './mailer.js';
 
 /* ------------------------------------------------------------------ */
 /* Catálogo de permisos granulares                                     */
@@ -97,6 +98,17 @@ export interface UserRecord {
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string | null;
+  inviteTokenHash?: string | null;
+  inviteExpiresAt?: string | null;
+  passwordResetTokenHash?: string | null;
+  passwordResetExpiresAt?: string | null;
+  twoFactorEnabled?: boolean;
+  twoFactorSecret?: string | null;
+  twoFactorPendingSecret?: string | null;
+  twoFactorPendingCreatedAt?: string | null;
+  twoFactorRecoveryHashes?: string[];
+  failedLoginCount?: number;
+  lockedUntil?: string | null;
 }
 
 export interface PublicUser {
@@ -112,6 +124,7 @@ export interface PublicUser {
   createdAt: string;
   updatedAt: string;
   lastLoginAt: string | null;
+  twoFactorEnabled: boolean;
 }
 
 export interface AuditEntry {
@@ -131,11 +144,19 @@ interface SessionRecord {
   expiresAt: string;
 }
 
+interface LoginChallenge {
+  tokenHash: string;
+  userId: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
 interface AuthStore {
   roles: RoleRecord[];
   users: UserRecord[];
   sessions: SessionRecord[];
   audit: AuditEntry[];
+  loginChallenges: LoginChallenge[];
 }
 
 declare global {
@@ -270,7 +291,7 @@ function seedUsers(): UserRecord[] {
 }
 
 function freshStore(): AuthStore {
-  return { roles: defaultRoles(), users: seedUsers(), sessions: [], audit: [] };
+  return { roles: defaultRoles(), users: seedUsers(), sessions: [], audit: [], loginChallenges: [] };
 }
 
 function loadStore(): AuthStore {
@@ -282,6 +303,7 @@ function loadStore(): AuthStore {
         users: Array.isArray(parsed.users) ? parsed.users : [],
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
         audit: Array.isArray(parsed.audit) ? parsed.audit : [],
+        loginChallenges: Array.isArray(parsed.loginChallenges) ? parsed.loginChallenges : [],
       };
       // Fusiona roles nuevos que no existan en archivos antiguos
       for (const role of defaultRoles()) {
@@ -321,7 +343,9 @@ function cleanupSessions(): void {
   const now = Date.now();
   const before = store.sessions.length;
   store.sessions = store.sessions.filter((s) => Date.parse(s.expiresAt) > now);
-  if (store.sessions.length !== before) persist();
+  const beforeChallenges = store.loginChallenges.length;
+  store.loginChallenges = store.loginChallenges.filter((c) => Date.parse(c.expiresAt) > now);
+  if (store.sessions.length !== before || store.loginChallenges.length !== beforeChallenges) persist();
 }
 
 /* ------------------------------------------------------------------ */
@@ -389,6 +413,7 @@ export function toPublicUser(user: UserRecord): PublicUser {
     createdAt: user.createdAt,
     updatedAt: user.updatedAt,
     lastLoginAt: user.lastLoginAt ?? null,
+    twoFactorEnabled: Boolean(user.twoFactorEnabled),
   };
 }
 
@@ -552,21 +577,389 @@ export function requireAnyPermission(permissions: string[]) {
 /* Autenticación y gestión de usuarios                                 */
 /* ------------------------------------------------------------------ */
 
-export function loginUser(emailInput: string, password: string): PublicUser {
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCK_MINUTES = 15;
+const RESET_TOKEN_MINUTES = 30;
+const INVITE_TOKEN_DAYS = 7;
+const CHALLENGE_MINUTES = 5;
+
+function generateRawToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function hashOpaqueToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function safeHashEquals(expectedHash: string, rawToken: string): boolean {
+  try {
+    const expected = Buffer.from(expectedHash, 'hex');
+    const provided = Buffer.from(hashOpaqueToken(rawToken), 'hex');
+    return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+  } catch {
+    return false;
+  }
+}
+
+function finishLogin(record: UserRecord): PublicUser {
+  record.lastLoginAt = new Date().toISOString();
+  record.failedLoginCount = 0;
+  record.lockedUntil = null;
+  record.updatedAt = new Date().toISOString();
+  const user = toPublicUser(record);
+  recordAudit(user, 'auth.login', 'Inicio de sesión correcto');
+  persist();
+  return user;
+}
+
+export type LoginResult =
+  | { requiresTwoFactor: false; user: PublicUser }
+  | { requiresTwoFactor: true; challengeToken: string; name: string; email: string };
+
+export function beginLogin(emailInput: string, password: string): LoginResult {
   const email = emailInput.trim().toLowerCase();
   const record = store.users.find((u) => u.email.toLowerCase() === email);
+  if (record?.lockedUntil && Date.parse(record.lockedUntil) > Date.now()) {
+    const minutes = Math.max(1, Math.ceil((Date.parse(record.lockedUntil) - Date.now()) / 60_000));
+    recordAudit(null, 'auth.login_blocked', `Cuenta bloqueada temporalmente para ${email} (${minutes} min restantes)`);
+    throw new HttpError(423, `Demasiados intentos fallidos. Intenta de nuevo en ${minutes} minuto(s).`);
+  }
   if (!record || !verifyPassword(password, record.passwordSalt, record.passwordHash)) {
+    if (record) {
+      record.failedLoginCount = (record.failedLoginCount ?? 0) + 1;
+      if (record.failedLoginCount >= MAX_LOGIN_ATTEMPTS) {
+        record.lockedUntil = new Date(Date.now() + LOGIN_LOCK_MINUTES * 60_000).toISOString();
+        record.failedLoginCount = 0;
+        recordAudit(null, 'auth.login_blocked', `Cuenta bloqueada por intentos fallidos: ${email}`);
+        persist();
+        throw new HttpError(423, `Demasiados intentos fallidos. La cuenta quedó bloqueada por ${LOGIN_LOCK_MINUTES} minutos.`);
+      }
+      persist();
+    }
     recordAudit(null, 'auth.login_failed', `Intento fallido para ${email || '(sin email)'}`);
     throw new HttpError(401, 'Credenciales inválidas. Revisa tu email y contraseña.');
+  }
+  if (record.inviteTokenHash) {
+    recordAudit(null, 'auth.login_blocked', `Invitación pendiente de activación: ${email}`);
+    throw new HttpError(403, 'Tu cuenta está pendiente de activación. Revisa el enlace de invitación enviado a tu correo.');
   }
   if (!record.active) {
     recordAudit(null, 'auth.login_blocked', `Cuenta inactiva ${email}`);
     throw new HttpError(403, 'Tu cuenta está desactivada. Contacta con un administrador.');
   }
-  record.lastLoginAt = new Date().toISOString();
-  const user = toPublicUser(record);
-  recordAudit(user, 'auth.login', 'Inicio de sesión correcto');
+  if (record.twoFactorEnabled && record.twoFactorSecret) {
+    cleanupSessions();
+    const challengeToken = generateRawToken();
+    const now = Date.now();
+    store.loginChallenges.push({
+      tokenHash: hashOpaqueToken(challengeToken),
+      userId: record.id,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + CHALLENGE_MINUTES * 60_000).toISOString(),
+    });
+    record.failedLoginCount = 0;
+    record.lockedUntil = null;
+    persist();
+    return { requiresTwoFactor: true, challengeToken, name: record.name, email: record.email };
+  }
+  return { requiresTwoFactor: false, user: finishLogin(record) };
+}
+
+export function verifyTwoFactorLogin(challengeTokenInput: string, codeInput: string, recoveryCodeInput?: string): PublicUser {
+  const challengeToken = String(challengeTokenInput ?? '').trim();
+  const challenge = challengeToken
+    ? store.loginChallenges.find((item) => safeHashEquals(item.tokenHash, challengeToken))
+    : undefined;
+  if (!challenge) throw new HttpError(401, 'El desafío de verificación expiró o es inválido. Inicia sesión de nuevo.');
+  if (Date.parse(challenge.expiresAt) <= Date.now()) {
+    store.loginChallenges = store.loginChallenges.filter((item) => item.tokenHash !== challenge.tokenHash);
+    persist();
+    throw new HttpError(401, 'El código de verificación expiró. Inicia sesión de nuevo.');
+  }
+  const record = store.users.find((u) => u.id === challenge.userId && u.active);
+  if (!record || !record.twoFactorEnabled || !record.twoFactorSecret) {
+    store.loginChallenges = store.loginChallenges.filter((item) => item.tokenHash !== challenge.tokenHash);
+    persist();
+    throw new HttpError(403, 'La verificación en dos pasos no está disponible para esta cuenta.');
+  }
+  let valid = false;
+  const recoveryRaw = String(recoveryCodeInput ?? '').trim();
+  if (recoveryRaw) {
+    const hashes = record.twoFactorRecoveryHashes ?? [];
+    const index = hashes.findIndex((hash) => safeHashEquals(hash, recoveryRaw.toUpperCase()));
+    if (index >= 0) {
+      hashes.splice(index, 1);
+      record.twoFactorRecoveryHashes = hashes;
+      valid = true;
+    }
+  } else {
+    valid = verifyTotp(record.twoFactorSecret, String(codeInput ?? ''));
+  }
+  if (!valid) {
+    recordAudit(toPublicUser(record), 'auth.2fa_failed', 'Código 2FA inválido');
+    throw new HttpError(401, 'Código de verificación inválido.');
+  }
+  store.loginChallenges = store.loginChallenges.filter((item) => item.tokenHash !== challenge.tokenHash);
+  record.updatedAt = new Date().toISOString();
+  return finishLogin(record);
+}
+
+export async function requestPasswordReset(emailInput: string): Promise<{ ok: true; devResetUrl?: string }> {
+  const email = String(emailInput ?? '').trim().toLowerCase();
+  const record = store.users.find((u) => u.email.toLowerCase() === email && u.active && !u.inviteTokenHash);
+  if (!record) return { ok: true };
+  const token = generateRawToken();
+  record.passwordResetTokenHash = hashOpaqueToken(token);
+  record.passwordResetExpiresAt = new Date(Date.now() + RESET_TOKEN_MINUTES * 60_000).toISOString();
+  record.updatedAt = new Date().toISOString();
   persist();
+  const resetUrl = `${mailer.publicAppUrl()}/restablecer?token=${token}`;
+  await mailer.sendMail({
+    to: record.email,
+    subject: 'Restablece tu contraseña de Updata',
+    text: `Hola ${record.name},\n\nRecibimos una solicitud para restablecer tu contraseña de Updata. Abre este enlace (vence en ${RESET_TOKEN_MINUTES} minutos):\n${resetUrl}\n\nSi no solicitaste este cambio, ignora este correo.`,
+  });
+  recordAudit(
+    { id: record.id, name: record.name, email: record.email },
+    'auth.password_reset_requested',
+    'Solicitud de restablecimiento de contraseña',
+  );
+  if (!mailer.isMailConfigured() && process.env.NODE_ENV !== 'production') {
+    return { ok: true, devResetUrl: resetUrl };
+  }
+  return { ok: true };
+}
+
+export function resetPasswordWithToken(tokenInput: string, newPassword: string): PublicUser {
+  const token = String(tokenInput ?? '').trim();
+  const record = token
+    ? store.users.find((u) => u.passwordResetTokenHash && safeHashEquals(u.passwordResetTokenHash, token))
+    : undefined;
+  if (
+    !record ||
+    !record.passwordResetExpiresAt ||
+    Date.parse(record.passwordResetExpiresAt) <= Date.now() ||
+    !record.active
+  ) {
+    throw new HttpError(422, 'El enlace para restablecer la contraseña es inválido o venció.');
+  }
+  validatePassword(newPassword);
+  const { hash, salt } = hashPassword(newPassword);
+  record.passwordHash = hash;
+  record.passwordSalt = salt;
+  record.passwordResetTokenHash = null;
+  record.passwordResetExpiresAt = null;
+  record.failedLoginCount = 0;
+  record.lockedUntil = null;
+  record.updatedAt = new Date().toISOString();
+  endUserSessions(record.id);
+  persist();
+  const user = toPublicUser(record);
+  recordAudit(user, 'auth.password_reset', 'Contraseña restablecida con enlace de recuperación');
+  return user;
+}
+
+export async function inviteUser(
+  input: Record<string, unknown>,
+  actor: PublicUser,
+): Promise<{ user: PublicUser; devInviteUrl?: string }> {
+  const name = validateName(input.name);
+  const email = validateEmail(input.email);
+  if (store.users.some((u) => u.email.toLowerCase() === email)) {
+    throw new HttpError(409, 'Ya existe un usuario con ese email.');
+  }
+  const roleId = validateRole(input.roleId);
+  const tenantId = input.tenantId !== undefined && String(input.tenantId).trim() ? String(input.tenantId).trim() : actor.tenantId;
+  const tenant = tenants.getTenant(tenantId);
+  if (!tenant) throw new HttpError(422, 'La organización (tenant) indicada no existe.');
+  if (!tenant.active) throw new HttpError(403, 'La organización indicada está inactiva.');
+  const overrides = sanitizeOverrides(input.overrides);
+  const token = generateRawToken();
+  const now = new Date().toISOString();
+  const randomPassword = crypto.randomBytes(24).toString('hex');
+  const { hash, salt } = hashPassword(randomPassword);
+  const record: UserRecord = {
+    id: newId('usr'),
+    name,
+    email,
+    passwordHash: hash,
+    passwordSalt: salt,
+    roleId,
+    tenantId,
+    active: input.active === undefined ? true : Boolean(input.active),
+    overrides: roleId === 'superadmin' ? { allow: [], deny: [] } : overrides,
+    createdAt: now,
+    updatedAt: now,
+    lastLoginAt: null,
+    inviteTokenHash: hashOpaqueToken(token),
+    inviteExpiresAt: new Date(Date.now() + INVITE_TOKEN_DAYS * 86_400_000).toISOString(),
+    twoFactorEnabled: false,
+  };
+  store.users.push(record);
+  persist();
+  const inviteUrl = `${mailer.publicAppUrl()}/activar?token=${token}`;
+  await mailer.sendMail({
+    to: record.email,
+    subject: 'Te invitaron a Updata',
+    text: `Hola ${record.name},\n\n${actor.name} te invitó a unirte a Updata para la organización ${tenant.name}. Activa tu cuenta con una contraseña en este enlace (vence en ${INVITE_TOKEN_DAYS} días):\n${inviteUrl}`,
+  });
+  const user = toPublicUser(record);
+  recordAudit(actor, 'user.invite', `Invitación enviada: ${user.name} (${user.email}) · rol ${user.roleName}`);
+  if (!mailer.isMailConfigured() && process.env.NODE_ENV !== 'production') {
+    return { user, devInviteUrl: inviteUrl };
+  }
+  return { user };
+}
+
+export function acceptInvitation(tokenInput: string, newPassword: string): PublicUser {
+  const token = String(tokenInput ?? '').trim();
+  const record = token ? store.users.find((u) => u.inviteTokenHash && safeHashEquals(u.inviteTokenHash, token)) : undefined;
+  if (
+    !record ||
+    !record.inviteExpiresAt ||
+    Date.parse(record.inviteExpiresAt) <= Date.now()
+  ) {
+    throw new HttpError(422, 'La invitación es inválida o venció. Solicita una nueva invitación.');
+  }
+  validatePassword(newPassword);
+  const { hash, salt } = hashPassword(newPassword);
+  record.passwordHash = hash;
+  record.passwordSalt = salt;
+  record.inviteTokenHash = null;
+  record.inviteExpiresAt = null;
+  record.active = true;
+  record.updatedAt = new Date().toISOString();
+  persist();
+  const user = toPublicUser(record);
+  recordAudit(user, 'user.accepted_invite', 'Invitación aceptada y contraseña establecida');
+  return user;
+}
+
+/* --------------------------- 2FA (TOTP) --------------------------- */
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function base32Encode(buffer: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let output = '';
+  for (const byte of buffer) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return output;
+}
+
+function base32Decode(input: string): Buffer {
+  const clean = input.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const char of clean) {
+    const index = BASE32_ALPHABET.indexOf(char);
+    if (index < 0) continue;
+    value = (value << 5) | index;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function totpAt(secret: string, step: number): string {
+  const key = base32Decode(secret);
+  const counter = Buffer.alloc(8);
+  counter.writeUInt32BE(Math.floor(step / 0x100000000), 0);
+  counter.writeUInt32BE(step >>> 0, 4);
+  const hmac = crypto.createHmac('sha1', key).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binary =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, '0');
+}
+
+export function verifyTotp(secret: string, codeInput: string, window = 1): boolean {
+  const code = String(codeInput ?? '').replace(/\D/g, '').slice(0, 6);
+  if (!secret || code.length !== 6) return false;
+  const step = Math.floor(Date.now() / 30_000);
+  for (let delta = -window; delta <= window; delta += 1) {
+    const expected = totpAt(secret, step + delta);
+    if (expected.length === code.length) {
+      try {
+        if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(code))) return true;
+      } catch {
+        // continúa
+      }
+    }
+  }
+  return false;
+}
+
+export function startTwoFactorSetup(userId: string): { secret: string; otpauthUrl: string } {
+  const record = store.users.find((u) => u.id === userId);
+  if (!record) throw new HttpError(404, 'Usuario no encontrado.');
+  const secret = base32Encode(crypto.randomBytes(20));
+  record.twoFactorPendingSecret = secret;
+  record.twoFactorPendingCreatedAt = new Date().toISOString();
+  record.updatedAt = new Date().toISOString();
+  persist();
+  const issuer = encodeURIComponent('Updata');
+  const account = encodeURIComponent(record.email);
+  return {
+    secret,
+    otpauthUrl: `otpauth://totp/${issuer}:${account}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`,
+  };
+}
+
+export function enableTwoFactor(userId: string, code: string): { user: PublicUser; recoveryCodes: string[] } {
+  const record = store.users.find((u) => u.id === userId);
+  if (!record) throw new HttpError(404, 'Usuario no encontrado.');
+  if (!record.twoFactorPendingSecret) throw new HttpError(422, 'Primero inicia la configuración de 2FA.');
+  if (!verifyTotp(record.twoFactorPendingSecret, code)) {
+    throw new HttpError(422, 'El código de 6 dígitos no es válido. Verifica la hora de tu dispositivo.');
+  }
+  const recoveryCodes = Array.from({ length: 10 }, () => crypto.randomBytes(4).toString('hex').toUpperCase());
+  record.twoFactorSecret = record.twoFactorPendingSecret;
+  record.twoFactorPendingSecret = null;
+  record.twoFactorPendingCreatedAt = null;
+  record.twoFactorEnabled = true;
+  record.twoFactorRecoveryHashes = recoveryCodes.map((codeValue) => hashOpaqueToken(codeValue));
+  record.updatedAt = new Date().toISOString();
+  persist();
+  const user = toPublicUser(record);
+  recordAudit(user, 'auth.2fa_enabled', 'Verificación en dos pasos activada');
+  return { user, recoveryCodes };
+}
+
+export function disableTwoFactor(userId: string, credential: string): PublicUser {
+  const record = store.users.find((u) => u.id === userId);
+  if (!record) throw new HttpError(404, 'Usuario no encontrado.');
+  if (!record.twoFactorEnabled) throw new HttpError(422, 'La verificación en dos pasos no está activa.');
+  const raw = String(credential ?? '').trim();
+  const recoveryHashes = record.twoFactorRecoveryHashes ?? [];
+  const recoveryIndex = recoveryHashes.findIndex((hash) => safeHashEquals(hash, raw.toUpperCase()));
+  const valid = recoveryIndex >= 0 || verifyTotp(record.twoFactorSecret ?? '', raw);
+  if (!valid) throw new HttpError(422, 'Código 2FA o código de recuperación inválido.');
+  if (recoveryIndex >= 0) recoveryHashes.splice(recoveryIndex, 1);
+  record.twoFactorEnabled = false;
+  record.twoFactorSecret = null;
+  record.twoFactorPendingSecret = null;
+  record.twoFactorPendingCreatedAt = null;
+  record.twoFactorRecoveryHashes = [];
+  record.updatedAt = new Date().toISOString();
+  persist();
+  const user = toPublicUser(record);
+  recordAudit(user, 'auth.2fa_disabled', 'Verificación en dos pasos desactivada');
   return user;
 }
 

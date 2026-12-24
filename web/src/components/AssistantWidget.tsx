@@ -53,6 +53,7 @@ export function AssistantWidget() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nextId = useRef(1);
+  const historyLoaded = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -94,6 +95,22 @@ export function AssistantWidget() {
     if (!open) return;
     const timer = window.setTimeout(() => inputRef.current?.focus(), 120);
     return () => window.clearTimeout(timer);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || historyLoaded.current) return;
+    historyLoaded.current = true;
+    api
+      .get<{ messages: Array<{ role: 'user' | 'assistant'; content: string }> }>('/ai/history')
+      .then((res) => {
+        if (!res.messages?.length) return;
+        setMessages((prev) =>
+          prev.length
+            ? prev
+            : res.messages.map((entry) => ({ id: nextId.current++, role: entry.role, content: entry.content })),
+        );
+      })
+      .catch(() => undefined);
   }, [open]);
 
   useEffect(() => {
@@ -145,6 +162,7 @@ export function AssistantWidget() {
   const clearConversation = () => {
     setMessages([]);
     setError(null);
+    void api.delete('/ai/history').catch(() => undefined);
     inputRef.current?.focus();
   };
 

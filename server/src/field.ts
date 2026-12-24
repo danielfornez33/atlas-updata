@@ -1,3 +1,4 @@
+import { currentTenantId } from './tenantContext.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -290,41 +291,75 @@ function freshStore(): FieldStore {
   };
 }
 
-function loadStore(): FieldStore {
+function normalizeFieldStore(parsed: Partial<FieldStore> | undefined): FieldStore {
+  return {
+    routes: Array.isArray(parsed?.routes) ? parsed.routes : [],
+    visits: Array.isArray(parsed?.visits) ? parsed.visits : [],
+    prospects: Array.isArray(parsed?.prospects) ? parsed.prospects : [],
+    geos: parsed?.geos && typeof parsed.geos === 'object' ? parsed.geos : {},
+    photos: Array.isArray(parsed?.photos) ? parsed.photos : [],
+    payments: Array.isArray(parsed?.payments) ? parsed.payments : [],
+    credit: parsed?.credit && typeof parsed.credit === 'object' ? parsed.credit : {},
+    inventory:
+      Array.isArray(parsed?.inventory) && parsed.inventory.length > 0 ? parsed.inventory : seedInventory(),
+    settings: {
+      geofenceRadiusM:
+        typeof parsed?.settings?.geofenceRadiusM === 'number' ? parsed.settings.geofenceRadiusM : 120,
+      lastRate:
+        typeof parsed?.settings?.lastRate === 'number' && parsed.settings.lastRate > 0 ? parsed.settings.lastRate : 0,
+    },
+  };
+}
+
+function loadStore(): Record<string, FieldStore> {
   try {
     if (fs.existsSync(FIELD_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(FIELD_FILE, 'utf8')) as Partial<FieldStore>;
-      return {
-        routes: Array.isArray(parsed.routes) ? parsed.routes : [],
-        visits: Array.isArray(parsed.visits) ? parsed.visits : [],
-        prospects: Array.isArray(parsed.prospects) ? parsed.prospects : [],
-        geos: parsed.geos && typeof parsed.geos === 'object' ? parsed.geos : {},
-        photos: Array.isArray(parsed.photos) ? parsed.photos : [],
-        payments: Array.isArray(parsed.payments) ? parsed.payments : [],
-        credit: parsed.credit && typeof parsed.credit === 'object' ? parsed.credit : {},
-        inventory:
-          Array.isArray(parsed.inventory) && parsed.inventory.length > 0 ? parsed.inventory : seedInventory(),
-        settings: {
-          geofenceRadiusM:
-            typeof parsed.settings?.geofenceRadiusM === 'number' ? parsed.settings.geofenceRadiusM : 120,
-          lastRate: typeof parsed.settings?.lastRate === 'number' && parsed.settings.lastRate > 0 ? parsed.settings.lastRate : 0,
-        },
+      const parsed = JSON.parse(fs.readFileSync(FIELD_FILE, 'utf8')) as Partial<FieldStore> & {
+        tenants?: Record<string, Partial<FieldStore>>;
       };
+      if (parsed.tenants && typeof parsed.tenants === 'object') {
+        const tenants: Record<string, FieldStore> = {};
+        for (const [tenantId, data] of Object.entries(parsed.tenants)) {
+          if (tenantId.trim()) tenants[tenantId] = normalizeFieldStore(data);
+        }
+        return tenants;
+      }
+      return { tnt_default: normalizeFieldStore(parsed) };
     }
   } catch (error) {
     console.warn('[field] no se pudo leer field.json, se reinicia:', (error as Error).message);
   }
-  return freshStore();
+  return { tnt_default: freshStore() };
 }
 
-let store: FieldStore = loadStore();
+let tenants: Record<string, FieldStore> = loadStore();
+
+function tenantStore(tenantId: string = currentTenantId()): FieldStore {
+  if (!tenants[tenantId]) tenants[tenantId] = freshStore();
+  return tenants[tenantId];
+}
 
 function persist(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${FIELD_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify({ tenants }, null, 2));
   fs.renameSync(tmp, FIELD_FILE);
 }
+
+const store = new Proxy({} as FieldStore, {
+  get(_target, prop, receiver) {
+    return Reflect.get(tenantStore(), prop, receiver);
+  },
+  set(_target, prop, value) {
+    return Reflect.set(tenantStore(), prop, value);
+  },
+  ownKeys() {
+    return Reflect.ownKeys(tenantStore());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(tenantStore(), prop);
+  },
+});
 
 function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;

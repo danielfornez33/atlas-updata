@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
 import * as tenants from './tenants.js';
+import { runWithTenant } from './tenantContext.js';
 import type { NextFunction, Request, Response } from 'express';
 
 /* ------------------------------------------------------------------ */
@@ -321,7 +322,7 @@ export function requireApiKey(requiredScopes: ApiScope[] = []) {
     req.apiKey = toPublic(record);
     req.apiTenantId = record.tenantId;
     touch(record);
-    next();
+    runWithTenant(record.tenantId, next);
   };
 }
 

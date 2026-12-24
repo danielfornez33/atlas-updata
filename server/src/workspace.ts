@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
+import { currentTenantId } from './tenantContext.js';
 
 const FILE = path.join(DATA_DIR, 'workspace.json');
 
@@ -57,37 +58,71 @@ function emptyWorkspace(): Workspace {
   return { lists: [], watchlist: [], rules: [] };
 }
 
-function load(): Workspace {
+function normalizeWorkspace(parsed: Partial<Workspace> | undefined): Workspace {
+  return {
+    lists: Array.isArray(parsed?.lists) ? parsed.lists : [],
+    watchlist: Array.isArray(parsed?.watchlist) ? parsed.watchlist : [],
+    rules: Array.isArray(parsed?.rules) ? parsed.rules : [],
+  };
+}
+
+function load(): Record<string, Workspace> {
   try {
     if (fs.existsSync(FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(FILE, 'utf8')) as Partial<Workspace>;
-      return {
-        lists: Array.isArray(parsed.lists) ? parsed.lists : [],
-        watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],
-        rules: Array.isArray(parsed.rules) ? parsed.rules : [],
+      const parsed = JSON.parse(fs.readFileSync(FILE, 'utf8')) as Partial<Workspace> & {
+        tenants?: Record<string, Partial<Workspace>>;
       };
+      if (parsed.tenants && typeof parsed.tenants === 'object') {
+        const tenants: Record<string, Workspace> = {};
+        for (const [tenantId, data] of Object.entries(parsed.tenants)) {
+          if (tenantId.trim()) tenants[tenantId] = normalizeWorkspace(data);
+        }
+        return tenants;
+      }
+      // Migración del formato anterior de un solo tenant.
+      return { tnt_default: normalizeWorkspace(parsed) };
     }
   } catch (error) {
     console.warn('[workspace] no se pudo leer workspace.json, se reinicia:', (error as Error).message);
   }
-  return emptyWorkspace();
+  return { tnt_default: emptyWorkspace() };
 }
 
-let state: Workspace = load();
+let tenants: Record<string, Workspace> = load();
+
+function tenantWorkspace(tenantId: string = currentTenantId()): Workspace {
+  if (!tenants[tenantId]) tenants[tenantId] = emptyWorkspace();
+  return tenants[tenantId];
+}
 
 function persist(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify({ tenants }, null, 2));
   fs.renameSync(tmp, FILE);
 }
+
+const state = new Proxy({} as Workspace, {
+  get(_target, prop, receiver) {
+    return Reflect.get(tenantWorkspace(), prop, receiver);
+  },
+  set(_target, prop, value) {
+    return Reflect.set(tenantWorkspace(), prop, value);
+  },
+  ownKeys() {
+    return Reflect.ownKeys(tenantWorkspace());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(tenantWorkspace(), prop);
+  },
+});
 
 function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
 }
 
-export function getWorkspace(): Workspace {
-  return state;
+export function getWorkspace(tenantId?: string): Workspace {
+  return tenantId ? tenantWorkspace(tenantId) : state;
 }
 
 /* ----------------------------- Listas ----------------------------- */

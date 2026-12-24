@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createApiRouter } from './api.js';
 import { ensureCatalog } from './catalog.js';
 import { isKeyConfigured } from './source.js';
+import { startScheduler } from './scheduler.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -13,6 +14,37 @@ const WEB_DIST = path.resolve(__dirname, '../../web/dist');
 
 const app = express();
 app.disable('x-powered-by');
+if (process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
+
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "media-src 'self' blob:",
+  "worker-src 'self' blob:",
+  "manifest-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join('; ');
+
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self), payment=(self)');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', CSP);
+  if (process.env.NODE_ENV === 'production' || process.env.COOKIE_SECURE === 'true') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
 app.use(express.json({ limit: '6mb' }));
 
 app.use((req, res, next) => {
@@ -55,6 +87,7 @@ app.listen(PORT, () => {
   if (fs.existsSync(path.join(WEB_DIST, 'index.html'))) {
     console.log('  Frontend compilado servido desde web/dist');
   }
+  startScheduler();
   // Precalentamiento del catálogo en segundo plano (no bloquea el arranque)
   ensureCatalog()
     .then((catalog) => console.log(`  Catálogo precargado: ${catalog.items.length} entidades`))

@@ -2,10 +2,15 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { api } from '../lib/api';
 import type { AuthUser } from '../lib/types';
 
+export type LoginOutcome =
+  | { requiresTwoFactor: false; user: AuthUser }
+  | { requiresTwoFactor: true; challengeToken: string; name: string; email: string };
+
 interface AuthContextValue {
   user: AuthUser | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<AuthUser>;
+  login: (email: string, password: string) => Promise<LoginOutcome>;
+  verifyTwoFactor: (challengeToken: string, code: string, recoveryCode?: string) => Promise<AuthUser>;
   logout: () => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   refresh: () => Promise<void>;
@@ -36,8 +41,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('atlas:unauthorized', onUnauthorized);
   }, [refresh]);
 
-  const login = useCallback(async (email: string, password: string) => {
-    const res = await api.post<{ user: AuthUser }>('/auth/login', { email, password });
+  const login = useCallback(async (email: string, password: string): Promise<LoginOutcome> => {
+    const res = await api.post<
+      | { user: AuthUser; requiresTwoFactor?: false }
+      | { requiresTwoFactor: true; challengeToken: string; name: string; email: string }
+    >('/auth/login', { email, password });
+    if (res.requiresTwoFactor) {
+      return {
+        requiresTwoFactor: true,
+        challengeToken: res.challengeToken,
+        name: res.name,
+        email: res.email,
+      };
+    }
+    setUser(res.user);
+    return { requiresTwoFactor: false, user: res.user };
+  }, []);
+
+  const verifyTwoFactor = useCallback(async (challengeToken: string, code: string, recoveryCode?: string) => {
+    const res = await api.post<{ user: AuthUser }>('/auth/2fa/verify', { challengeToken, code, recoveryCode });
     setUser(res.user);
     return res.user;
   }, []);
@@ -69,8 +91,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo<AuthContextValue>(
-    () => ({ user, loading, login, logout, changePassword, refresh, can }),
-    [user, loading, login, logout, changePassword, refresh, can],
+    () => ({ user, loading, login, verifyTwoFactor, logout, changePassword, refresh, can }),
+    [user, loading, login, verifyTwoFactor, logout, changePassword, refresh, can],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

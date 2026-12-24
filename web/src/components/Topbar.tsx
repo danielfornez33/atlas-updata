@@ -7,6 +7,7 @@ import { cn, timeAgo } from '../lib/format';
 import { ThemeToggle } from './ThemeToggle';
 import { UpdataMark } from './UpdataLogo';
 import { CreditsMenu } from './CreditsMenu';
+import { NotificationBell } from './NotificationBell';
 import { UserMenu } from './UserMenu';
 
 export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPalette: () => void }) {
@@ -109,6 +110,7 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
             )}
           </button>
         )}
+        <NotificationBell />
         <CreditsMenu />
         <div className="hidden sm:block">
           <ThemeToggle />

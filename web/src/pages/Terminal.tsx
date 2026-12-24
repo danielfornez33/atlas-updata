@@ -6,7 +6,6 @@ import {
   ArrowUpRight,
   Boxes,
   Building2,
-  CalendarClock,
   Compass,
   Database,
   FileCheck2,
@@ -14,7 +13,6 @@ import {
   MapPin,
   Package,
   RefreshCw,
-  ShieldAlert,
   TrendingUp,
   Truck,
 } from 'lucide-react';
@@ -22,7 +20,7 @@ import { Area, AreaChart, CartesianGrid, Line, LineChart, ResponsiveContainer, T
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { CHART } from '../lib/constants';
-import { cn, fmtCompact, fmtDate, fmtDec, fmtInt, fmtPct, fmtShare, monthLabel, statusLabel, timeAgo } from '../lib/format';
+import { cn, fmtCompact, fmtDate, fmtDec, fmtInt, fmtPct, fmtShare, monthLabel, timeAgo } from '../lib/format';
 import { summarizeOverview, type MonthSummary } from '../lib/market';
 import type { TerminalData } from '../lib/types';
 import {
@@ -30,7 +28,6 @@ import {
   Delta,
   EmptyState,
   ErrorBlock,
-  LoadingBlock,
   MiniBar,
   Panel,
   Segmented,
@@ -267,10 +264,9 @@ export default function TerminalPage() {
         />
       </div>
 
-      {/* Evolución + cobertura */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+      {/* Evolución del mercado */}
+      <div className="grid grid-cols-1 gap-4">
         <Panel
-          className="xl:col-span-2"
           eyebrow="Serie mensual agregada"
           title="Evolución del mercado"
           icon={TrendingUp}
@@ -348,72 +344,6 @@ export default function TerminalPage() {
           </div>
         </Panel>
 
-        <Panel eyebrow="Analítica de mercado" title="Cobertura y frescura" icon={CalendarClock}>
-          {status ? (
-            <div className="space-y-3.5">
-              {!status.historical_complete && (
-                <div className="flex items-start gap-2 rounded-lg border border-amber/30 bg-amber/[0.07] px-3 py-2.5 text-[11.5px] leading-relaxed text-amber-soft">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <div>
-                    <span className="font-medium">Cobertura parcial.</span> Hay {Number(status.coverage.meses)} meses cargados
-                    entre {monthLabel(status.coverage.desde)} y {monthLabel(status.coverage.hasta)}. No asumas una serie
-                    continua ni compares períodos sin validar la cobertura.
-                  </div>
-                </div>
-              )}
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="rounded-lg border border-line bg-abyss-925/60 px-3 py-2.5">
-                  <div className="label mb-1">Meses cargados</div>
-                  <div className="nums font-mono text-[20px] font-semibold text-mist-50">{Number(status.coverage.meses)}</div>
-                </div>
-                <div className="rounded-lg border border-line bg-abyss-925/60 px-3 py-2.5">
-                  <div className="label mb-1">Estado</div>
-                  <div className="mt-1">
-                    <Badge className={status.enabled ? 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300' : 'border-rose-400/40 bg-rose-400/10 text-rose-300'}>
-                      {status.enabled ? 'Activo' : 'Deshabilitado'}
-                    </Badge>
-                  </div>
-                </div>
-              </div>
-              <dl className="space-y-2.5 text-[12px]">
-                <div className="flex items-start justify-between gap-3">
-                  <dt className="text-mist-500">Watermark</dt>
-                  <dd className="nums text-right font-mono text-[11px] text-mist-200">{fmtDate(status.watermark, true)}</dd>
-                </div>
-                <div className="flex items-start justify-between gap-3">
-                  <dt className="text-mist-500">Último refresco</dt>
-                  <dd className="text-right">
-                    <span className="block font-mono text-[11px] text-mist-200">
-                      {statusLabel(status.last_run?.status)}
-                      {status.last_run?.months_refreshed !== undefined ? ` · ${status.last_run.months_refreshed} mes(es)` : ''}
-                    </span>
-                    <span className="mt-0.5 block text-[10.5px] text-mist-500">
-                      {status.last_run?.finished_at ? fmtDate(status.last_run.finished_at, true) : '—'}
-                    </span>
-                  </dd>
-                </div>
-                <div className="flex items-start justify-between gap-3">
-                  <dt className="text-mist-500">Próximo backfill</dt>
-                  <dd className="text-right font-mono text-[11px] text-mist-200">
-                    {status.backfill_next ? `${monthLabel(status.backfill_next)} → ${monthLabel(status.backfill_until)}` : 'Al día'}
-                  </dd>
-                </div>
-              </dl>
-              <div className="flex items-start gap-2 rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5 text-[11px] leading-relaxed text-mist-500">
-                <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-mist-500" />
-                <span>
-                  Los agregados analíticos son reconstruibles y pueden estar incompletos. Revisa{' '}
-                  <button type="button" className="text-signal underline-offset-2 hover:underline" onClick={() => navigate('/datos')}>
-                    Datos &amp; cobertura
-                  </button>{' '}
-                  antes de decisiones comerciales.
-                </span>
-              </div>
-            </div>
-          ) : (
-            <LoadingBlock label="Consultando estado" />
-          )}
-        </Panel>
       </div>
 
       {/* Rankings + geografía */}

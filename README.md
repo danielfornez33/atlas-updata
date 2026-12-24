@@ -59,7 +59,7 @@ Extras transversales:
   (`viewport-fit=cover` y `env(safe-area-inset-*)`), aviso de modo sin conexión, inputs sin zoom en iOS y tablas desplazables.
 - **API pública v1 para otras aplicaciones**: claves por organización (`upd_live_…`) con permisos granulares, hash SHA-256,
   rate limit por clave, cartera de contactos protegida por créditos y endpoints REST JSON documentados en Administración → API para apps.
-- **Asistente IA económico**: chat en lenguaje natural (`/asistente`) con OpenRouter y modelos de bajo costo (por defecto
+- **Asistente IA económico**: botón flotante en la esquina inferior derecha del panel que abre un chat en lenguaje natural con OpenRouter y modelos de bajo costo (por defecto
   `google/gemini-2.0-flash-lite-001`), sin modelos de última generación; si no hay clave o OpenRouter falla, responde en
   modo local determinista con costo $0. Incluye límites diarios por usuario/organización, tope de tokens de salida,
   historial acotado y estimación de costo por consulta.
@@ -480,8 +480,10 @@ Revision` y `Medicina Veterinaria`.
 
 ## Asistente IA económico (OpenRouter) y respaldo local
 
-La vista **Asistente IA** (`/asistente`, permiso `dashboard.view`) permite hacer preguntas en lenguaje natural sobre la
-operación de la organización, con respuestas breves basadas en su contexto real y con foco en **bajo costo**:
+El **Asistente IA** es un botón flotante en la esquina inferior derecha del panel (visible para usuarios con permiso
+`dashboard.view`; en móvil se ubica por encima de la barra de navegación inferior). Al pulsarlo abre un chat superpuesto
+sin salir de la pantalla actual, permitiendo hacer preguntas en lenguaje natural sobre la operación de la organización con
+respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 
 - **Proveedor**: OpenRouter (`OPENROUTER_API_KEY`) con un modelo económico configurable mediante `OPENROUTER_MODEL`
   (por defecto `google/gemini-2.0-flash-lite-001`; alternativas sugeridas: `openai/gpt-4o-mini`,

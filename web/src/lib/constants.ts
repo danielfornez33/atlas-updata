@@ -11,7 +11,6 @@ import {
   ListChecks,
   Route,
   ShieldAlert,
-  Sparkles,
   Plug,
   SlidersHorizontal,
   Stethoscope,
@@ -171,14 +170,6 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     title: 'Sistema',
     items: [
-      {
-        to: '/asistente',
-        label: 'Asistente IA',
-        icon: Sparkles,
-        description: 'Preguntas en lenguaje natural sobre créditos, ventas, cartera e inventario con modelos económicos',
-        keywords: 'ia inteligencia artificial asistente preguntar lenguaje natural openrouter chat ventas cartera inventario creditos',
-        permission: ['dashboard.view'],
-      },
       {
         to: '/datos',
         label: 'Datos & cobertura',

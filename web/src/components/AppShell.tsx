@@ -3,6 +3,7 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { MobileNav } from './MobileNav';
+import { AssistantWidget } from './AssistantWidget';
 import { TickerBar } from './TickerBar';
 import { CompareTray } from './CompareTray';
 import { Toasts } from './Toasts';
@@ -125,6 +126,7 @@ export function AppShell() {
         </main>
       </div>
       <MobileNav onMore={() => setMobileOpen(true)} menuOpen={mobileOpen} />
+      <AssistantWidget />
       {can('compare.view') && <CompareTray />}
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
       <AddToListModal />

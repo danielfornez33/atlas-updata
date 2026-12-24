@@ -1382,7 +1382,8 @@ export function createApiRouter(): Router {
 
   const canUseAi = auth.requirePermission('dashboard.view');
 
-  async function buildAiContext(req: Request): Promise<{ context: ai.AiChatContext; canSeeErp: boolean }> {
+  async function buildAiContext(req: Request, rawQuestion?: unknown): Promise<{ context: ai.AiChatContext; canSeeErp: boolean }> {
+    const question = typeof rawQuestion === 'string' ? rawQuestion : '';
     const user = req.user!;
     const tenantId = user.tenantId;
     const tenant = tenants.getTenant(tenantId);
@@ -1484,6 +1485,96 @@ export function createApiRouter(): Router {
           tipo: alert.tipo,
         })),
       };
+
+      // Búsqueda dirigida: si la pregunta menciona un cliente o producto concreto,
+      // se incluyen sus cifras exactas aunque no esté en el top del tablero.
+      const stopWords = new Set([
+        'farmacia', 'farmacias', 'drogueria', 'droguerias', 'cliente', 'clientes', 'producto', 'productos',
+        'venta', 'ventas', 'cartera', 'vencida', 'vencido', 'vencidas', 'vencidos', 'vence', 'vencen',
+        'vencimiento', 'vencimientos', 'inventario', 'stock', 'bajo', 'baja', 'bajos', 'credito', 'creditos',
+        'cuanto', 'cuanta', 'cuantos', 'cuantas', 'como', 'cual', 'cuales', 'tienen', 'tiene', 'sobre',
+        'para', 'esta', 'estan', 'puedes', 'puede', 'dime', 'muestra', 'muestrame', 'resumen', 'vendedor',
+        'vendedores', 'zona', 'zonas', 'riesgo', 'factura', 'facturas', 'cobro', 'cobros', 'cobranza',
+        'total', 'general', 'mes', 'hoy', 'ultimos', 'ultimo', 'datos', 'organizacion', 'dolar', 'dolares',
+        'euro', 'euros', 'bcv', 'tasa', 'tasas', 'cuenta', 'cuentas', 'mayor', 'mayores', 'mas', 'menos',
+        'cuales', 'quien', 'quienes', 'donde', 'cuando', 'porque', 'por', 'que', 'con', 'sin', 'del', 'las',
+        'los', 'una', 'unos', 'unas', 'sus', 'nuestros', 'nuestras', 'nuestro', 'nuestra', 'hay', 'son',
+      ]);
+      const normalize = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+      const tokens = [
+        ...new Set(
+          normalize(question)
+            .split(/[^a-z0-9]+/)
+            .filter((token) => (token.length >= 4 || /^\d{3,}$/.test(token)) && !stopWords.has(token)),
+        ),
+      ];
+      const matchesText = (value: string) => {
+        const haystack = normalize(value);
+        return tokens.some((token) => haystack.includes(token));
+      };
+      const round2 = (value: number) => Math.round(value * 100) / 100;
+      const validOrders = snapshot.pedidos.filter(
+        (order) => order.estado.toLowerCase() !== 'anulado' && order.fecha >= from && order.fecha <= today,
+      );
+      const daysBetweenLocal = (fromDay: string, toDay: string) =>
+        Math.max(0, Math.round((Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / 86_400_000));
+
+      if (tokens.length > 0) {
+        const matchedClients = snapshot.cuentas
+          .filter((account) => matchesText(`${account.codigo} ${account.nombre}`))
+          .slice(0, 3)
+          .map((account) => {
+            const accountOrders = validOrders.filter((order) => order.codigo_cliente === account.codigo);
+            const allValidOrders = snapshot.pedidos
+              .filter((order) => order.estado.toLowerCase() !== 'anulado' && order.codigo_cliente === account.codigo)
+              .sort((a, b) => b.fecha.localeCompare(a.fecha));
+            const lastOrder = allValidOrders[0]?.fecha ?? null;
+            const openReceivables = snapshot.cuentas_por_cobrar.filter(
+              (item) => item.codigo_cliente === account.codigo && item.saldo_usd > 0.005,
+            );
+            return {
+              codigo: account.codigo,
+              nombre: account.nombre,
+              zona: account.zona,
+              vendedor: account.vendedor_nombre,
+              activo: account.activo,
+              creditoLimiteUsd: account.credito_limite_usd,
+              ventasPeriodoUsd: round2(accountOrders.reduce((sum, order) => sum + order.total_usd, 0)),
+              pedidosPeriodo: accountOrders.length,
+              ultimoPedido: lastOrder,
+              diasSinCompra: lastOrder ? daysBetweenLocal(lastOrder, today) : null,
+              carteraTotalUsd: round2(openReceivables.reduce((sum, item) => sum + item.saldo_usd, 0)),
+              carteraVencidaUsd: round2(
+                openReceivables
+                  .filter((item) => item.fecha_vencimiento < today)
+                  .reduce((sum, item) => sum + item.saldo_usd, 0),
+              ),
+            };
+          });
+        const matchedProducts = snapshot.productos
+          .filter((product) => matchesText(`${product.sku} ${product.nombre}`))
+          .slice(0, 3)
+          .map((product) => {
+            const lots = snapshot.inventario.filter((item) => item.sku === product.sku);
+            const disponible = lots.reduce((sum, item) => sum + Math.max(0, item.cantidad - item.reservado), 0);
+            const salesLines = validOrders.flatMap((order) =>
+              order.lineas.filter((line) => line.sku === product.sku),
+            );
+            return {
+              sku: product.sku,
+              nombre: product.nombre,
+              categoria: product.categoria,
+              precioUsd: product.precio_usd,
+              disponible,
+              stockMinimo: product.stock_minimo,
+              stockBajo: product.stock_minimo > 0 ? disponible <= product.stock_minimo : false,
+              ventasUnidadesPeriodo: salesLines.reduce((sum, line) => sum + line.cantidad, 0),
+              ventasUsdPeriodo: round2(salesLines.reduce((sum, line) => sum + line.total_usd, 0)),
+            };
+          });
+        context.erp.matchedClients = matchedClients.length ? matchedClients : undefined;
+        context.erp.matchedProducts = matchedProducts.length ? matchedProducts : undefined;
+      }
     }
     return { context, canSeeErp };
   }
@@ -1497,7 +1588,7 @@ export function createApiRouter(): Router {
     canUseAi,
     rateLimit('ai-chat', 20, 600, 'consultas al asistente IA'),
     ah(async (req, res) => {
-      const { context, canSeeErp } = await buildAiContext(req);
+      const { context, canSeeErp } = await buildAiContext(req, req.body?.question);
       const result = await ai.chatWithAi({
         tenantId: req.user!.tenantId,
         userId: req.user!.id,

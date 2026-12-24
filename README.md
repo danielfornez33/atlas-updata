@@ -494,6 +494,16 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
   del tablero gerencial (últimos 30 días: KPIs, top clientes/productos/vendedores, stock bajo, vencimientos y alertas).
   Sin ese permiso, el asistente no recibe ni revela ventas, cartera, clientes ni inventario. Nunca se envían credenciales,
   claves API ni contactos no desbloqueados.
+- **Contexto de calidad para modelos pequeños**: los hechos se envían en español legible (no JSON técnico) y, si la pregunta
+  menciona un cliente o producto por nombre/código, se buscan coincidencias exactas en el snapshot y se agregan sus cifras
+  (ventas del período, pedidos, cartera, stock, vencimientos) aunque no estén en el top del tablero. El prompt exige copiar
+  nombres y cifras textualmente, no recalcular ni inventar, y responder exactamente lo preguntado.
+- **Cadena de respaldo de modelos**: `OPENROUTER_FALLBACK_MODELS` permite probar modelos económicos alternativos ante
+  `429`, `5xx`, timeout o respuesta vacía antes de caer al respaldo local (por ejemplo
+  `google/gemini-2.0-flash-lite-001,openai/gpt-4o-mini`). Los errores de credenciales/saldo (`401/402/403`) no reintentan.
+- **Recomendación de modelo**: un modelo de 4B parámetros como `google/gemma-3-4b-it` es ultra económico pero puede sonar
+  torpe o impreciso; para respuestas más coherentes manteniendo bajo costo se recomienda `google/gemini-2.0-flash-lite-001`
+  u `openai/gpt-4o-mini` (ambos de generación anterior, no premium).
 - **Control de costos**: `AI_MAX_OUTPUT_TOKENS` (450 por defecto), `AI_TEMPERATURE` (0.2), `AI_MAX_HISTORY_MESSAGES` (6),
   `AI_MAX_QUESTION_CHARS` (1200), cuotas diarias `AI_DAILY_REQUESTS_PER_USER` (40) y `AI_DAILY_REQUESTS_PER_TENANT` (200),
   más el rate limit de 20 consultas/10 min por usuario. El costo estimado se calcula con `AI_INPUT_COST_PER_M` y

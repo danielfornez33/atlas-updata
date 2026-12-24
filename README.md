@@ -502,6 +502,7 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 - **Respaldo local**: responde con reglas en español sobre créditos, plan, tasas BCV, ventas, cartera vencida, farmacias
   en riesgo, inventario y vendedores; indica cuando los datos son de demostración. Si OpenRouter falla en modo `auto`,
   devuelve la respuesta local con una nota del incidente (sin costo).
+- **Formato de respuestas**: el widget renderiza Markdown básico de forma segura (negritas `**texto**`, cursivas, código en línea, listas y encabezados) sin mostrar los asteriscos ni usar HTML externo.
 - **Endpoints web**: `GET /api/ai/status` (proveedor, modelo, límites y consumo del día) y `POST /api/ai/chat`
   (`{ question, history }`). El historial solo acepta mensajes `user`/`assistant` y se recorta en el servidor.
 

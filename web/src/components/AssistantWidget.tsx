@@ -17,6 +17,7 @@ import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { cn, errorMessage } from '../lib/format';
 import type { AiChatResult, AiStatus } from '../lib/types';
+import { MarkdownLite } from './MarkdownLite';
 
 interface ChatMessage {
   id: number;
@@ -290,13 +291,13 @@ export function AssistantWidget() {
                   <div className={cn('min-w-0 max-w-[88%]', isUser && 'flex flex-col items-end')}>
                     <div
                       className={cn(
-                        'whitespace-pre-wrap break-words rounded-xl px-3 py-2 text-[12px] leading-relaxed',
+                        'rounded-xl px-3 py-2 text-[12px] leading-relaxed',
                         isUser
-                          ? 'rounded-tr-sm bg-signal/15 text-mist-50'
+                          ? 'whitespace-pre-wrap break-words rounded-tr-sm bg-signal/15 text-mist-50'
                           : 'rounded-tl-sm border border-line bg-abyss-925/70 text-mist-200',
                       )}
                     >
-                      {message.content}
+                      {isUser ? message.content : <MarkdownLite text={message.content} />}
                     </div>
                     {!isUser && message.meta && (
                       <div className="mt-1 px-1 text-[9.5px] leading-snug text-mist-600">

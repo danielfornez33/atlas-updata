@@ -264,7 +264,13 @@ async function fetchAndBuild(): Promise<CatalogState> {
     return buildState(items, fetchedAt);
   } catch (error) {
     lastError = (error as Error).message;
-    const disk = state ? null : readDiskCache();
+    if (state) {
+      staleWarning = `No se pudo sincronizar con la API (${lastError}). Usando catálogo en caché de ${state.fetchedAt}.`;
+      lastSyncInfo = { fetchedAt: state.fetchedAt, count: state.items.length, source: 'stale' };
+      console.warn('[catalog] usando catálogo en memoria desactualizado:', lastError);
+      return state;
+    }
+    const disk = readDiskCache();
     if (disk) {
       staleWarning = `No se pudo sincronizar con la API (${lastError}). Usando caché local de ${disk.fetchedAt}.`;
       lastSyncInfo = { fetchedAt: disk.fetchedAt, count: disk.items.length, source: 'stale' };
@@ -275,37 +281,55 @@ async function fetchAndBuild(): Promise<CatalogState> {
   }
 }
 
-export async function ensureCatalog(force = false): Promise<CatalogState> {
-  if (!force && state) {
-    const age = Date.now() - state.loadedAt;
-    if (age < CATALOG_TTL_MS) return state;
-  }
+function startRefresh(): Promise<CatalogState> {
   if (loading) return loading;
-
-  // Caché en disco fresca: carga instantánea
-  if (!force) {
-    const disk = state ? null : readDiskCache();
-    if (disk) {
-      const age = Date.now() - Date.parse(disk.fetchedAt);
-      if (Number.isFinite(age) && age >= 0 && age < CATALOG_TTL_MS) {
-        state = buildState(disk.items, disk.fetchedAt);
-        lastSyncInfo = { fetchedAt: disk.fetchedAt, count: disk.items.length, source: 'disk' };
-        staleWarning = null;
-        console.log(`[catalog] cargado desde caché local: ${disk.items.length} entidades (${disk.fetchedAt})`);
-        return state;
-      }
-    }
-  }
-
   loading = fetchAndBuild()
     .then((next) => {
       state = next;
       return next;
     })
+    .catch((error) => {
+      if (state) {
+        console.warn('[catalog] no se pudo refrescar el catálogo; se mantiene la caché local:', (error as Error).message);
+        return state;
+      }
+      throw error;
+    })
     .finally(() => {
       loading = null;
     });
   return loading;
+}
+
+export async function ensureCatalog(force = false): Promise<CatalogState> {
+  if (!force && state) {
+    const age = Date.now() - state.loadedAt;
+    if (age < CATALOG_TTL_MS) return state;
+    // Caché vencida: se sirve inmediatamente el catálogo disponible y se refresca en segundo plano.
+    void startRefresh().catch(() => undefined);
+    return state;
+  }
+
+  // Caché en disco: carga instantánea. Si está vencida, se sirve y se refresca en segundo plano.
+  if (!force && !state) {
+    const disk = readDiskCache();
+    if (disk) {
+      state = buildState(disk.items, disk.fetchedAt);
+      lastSyncInfo = { fetchedAt: disk.fetchedAt, count: disk.items.length, source: 'disk' };
+      const age = Date.now() - Date.parse(disk.fetchedAt);
+      if (Number.isFinite(age) && age >= 0 && age < CATALOG_TTL_MS) {
+        staleWarning = null;
+        console.log(`[catalog] cargado desde caché local: ${disk.items.length} entidades (${disk.fetchedAt})`);
+      } else {
+        console.log(`[catalog] caché local vencida; se sirve mientras se refresca en segundo plano: ${disk.items.length} entidades`);
+        void startRefresh().catch(() => undefined);
+      }
+      return state;
+    }
+  }
+
+  if (loading) return loading;
+  return startRefresh();
 }
 
 export function getLoadedCatalog(): CatalogState | null {

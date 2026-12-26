@@ -946,6 +946,37 @@ a{color:var(--green)}
     notifications.createNotifications(recipients, content);
   }
 
+  /** Aviso interno solo para superadministradores cuando la analítica reporta cobertura parcial. */
+  function notifyAdminCoverage(status: unknown): void {
+    if (!status || typeof status !== 'object') return;
+    const info = status as {
+      historical_complete?: boolean;
+      coverage?: { meses?: unknown; desde?: string; hasta?: string };
+    };
+    if (info.historical_complete !== false) return;
+    const admins = auth.listUsers().filter((user) => user.active && user.roleId === 'superadmin');
+    if (!admins.length) return;
+    const title = 'Cobertura analítica parcial';
+    const months = Number(info.coverage?.meses) || 0;
+    const range =
+      typeof info.coverage?.desde === 'string' && typeof info.coverage?.hasta === 'string'
+        ? ` · ${info.coverage.desde.slice(0, 7)} → ${info.coverage.hasta.slice(0, 7)}`
+        : '';
+    const message = `La fuente de datos reporta cobertura parcial de la analítica${months ? ` (${months} meses cargados)` : ''}${range}. Este aviso se envía solo al administrador.`;
+    const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+    for (const admin of admins) {
+      if (notifications.hasNotificationSince(admin.tenantId, admin.id, title, dayStart)) continue;
+      notifications.createNotification({
+        tenantId: admin.tenantId,
+        userId: admin.id,
+        title,
+        message,
+        kind: 'warning',
+        link: '/datos',
+      });
+    }
+  }
+
   router.post(
     '/auth/password',
     ah(async (req, res) => {
@@ -1078,6 +1109,7 @@ a{color:var(--green)}
           generatedAt: new Date().toISOString(),
         };
       });
+      notifyAdminCoverage(data.status);
       res.json(data);
     }),
   );
@@ -1094,6 +1126,7 @@ a{color:var(--green)}
         cachedGet('analytics/overview-details', { meses, rol: 'ORIGEN' }, TTL.details).catch(() => null),
         cachedGet('analytics/overview-details', { meses, rol: 'DESTINO' }, TTL.details).catch(() => null),
       ]);
+      notifyAdminCoverage(analyticsStatus);
       res.json({
         meses,
         resumen,
@@ -1114,6 +1147,7 @@ a{color:var(--green)}
         cachedGet('analytics/status', {}, TTL.status).catch(() => null),
         cachedGet('scraper/status', {}, 30_000).catch(() => null),
       ]);
+      notifyAdminCoverage(analyticsStatus);
       res.json({
         resumen,
         analyticsStatus,

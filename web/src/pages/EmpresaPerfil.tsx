@@ -127,7 +127,7 @@ function TrendSection({ analytics, role }: { analytics: EntityAnalytics | null; 
       <EmptyState
         icon={TrendingUp}
         title={`Sin actividad observada como ${role === 'ORIGEN' ? 'proveedor' : 'comprador'}`}
-        description="No hay serie mensual para este rol en los últimos 12 meses. Cambia el rol para ver la actividad del otro lado o revisa la cobertura analítica."
+        description="No hay serie mensual para este rol en los últimos 12 meses. Cambia el rol para ver la actividad del otro lado."
       />
     );
   }
@@ -1297,7 +1297,6 @@ export default function EmpresaPerfilPage() {
         <span className="max-w-4xl">
           Unidades, envíos y participación corresponden a despachos observados en el mercado; no equivalen a ventas al consumidor,
           inventario ni facturación. Scores, tiers y señales miden actividad observada y no son calificación crediticia.
-          Cobertura analítica parcial: valida los períodos antes de concluir tendencias.
         </span>
       </div>
     </div>

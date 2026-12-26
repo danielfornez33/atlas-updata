@@ -1087,8 +1087,8 @@ export default function DrogueriaPage() {
           )}
 
           <p className="text-[10.5px] leading-relaxed text-mist-500">
-            Los indicadores de mercado se basan en actividad observada y pueden estar incompletos; úsalos como señales comerciales
-            y valida cada cuenta antes de contactar. La cartera marcada como «En cartera» proviene del snapshot del ERP configurado.
+            Los indicadores de mercado se basan en actividad observada; úsalos como señales comerciales y valida cada cuenta antes
+            de contactar. La cartera marcada como «En cartera» proviene del snapshot del ERP configurado.
             {data.erp.lastSyncAt ? ` Última sincronización ERP: ${timeAgo(data.erp.lastSyncAt)}.` : ' Usando datos demo del ERP.'}
           </p>
         </>

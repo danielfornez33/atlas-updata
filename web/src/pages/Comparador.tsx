@@ -663,7 +663,7 @@ export default function ComparadorPage() {
             <span>
               Los scores, tiers y comparativos miden actividad observada en el mercado durante los últimos 12 meses; no son una
               calificación crediticia ni un historial de pagos. «Envíos» y «unidades» representan despachos observados, no ventas
-              al consumidor. La cobertura analítica es parcial: contrasta siempre los períodos.
+              al consumidor.
             </span>
           </div>
         </>

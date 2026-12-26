@@ -552,7 +552,7 @@ export default function AlertasPage() {
           )}
           <div className="border-t border-line px-4 py-3 text-[10.5px] leading-relaxed text-mist-500">
             Evaluación bajo demanda contra la analítica de los últimos 12 meses (caché de 10 min). Las variaciones de unidades
-            comparan el último mes con actividad frente al anterior; el mes en curso puede ser parcial.
+            comparan el último mes con actividad frente al anterior.
           </div>
         </Panel>
 

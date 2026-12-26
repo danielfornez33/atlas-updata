@@ -53,14 +53,6 @@ const CAPABILITIES: Array<{ name: string; data: string; usage: string }> = [
   { name: 'Trazabilidad de envíos', data: 'Detalle por envío: origen, destino, productos, lotes y cantidades', usage: 'Explorador de envíos y ficha de trazabilidad' },
 ];
 
-function monthsBetween(fromISO: string | undefined, toISO: string | undefined): number | null {
-  if (!fromISO || !toISO) return null;
-  const a = /^(\d{4})-(\d{2})/.exec(fromISO);
-  const b = /^(\d{4})-(\d{2})/.exec(toISO);
-  if (!a || !b) return null;
-  return (Number(b[1]) - Number(a[1])) * 12 + (Number(b[2]) - Number(a[2])) + 1;
-}
-
 function num(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
@@ -82,9 +74,7 @@ export default function DatosPage() {
 
   const resumen = data?.resumen ?? null;
   const analytics = data?.analyticsStatus ?? null;
-  const totalMonthsRange = useMemo(() => monthsBetween(analytics?.coverage.desde, analytics?.coverage.hasta), [analytics]);
   const loadedMonths = analytics ? Number(analytics.coverage.meses) || 0 : 0;
-  const coveragePct = totalMonthsRange ? Math.min(100, (loadedMonths / totalMonthsRange) * 100) : 0;
 
   const typeRows = useMemo(() => (resumen?.distribucion_tipos ?? []).slice(0, 14), [resumen]);
   const maxType = Math.max(1, ...typeRows.map((r) => r.n));
@@ -127,7 +117,7 @@ export default function DatosPage() {
           <div className="label mb-1.5">Sistema · Observabilidad y gobernanza de datos</div>
           <h1 className="text-[24px] font-semibold tracking-[-0.01em] text-mist-50 lg:text-[27px]">Datos &amp; cobertura</h1>
           <p className="mt-1 max-w-2xl text-[12.5px] leading-relaxed text-mist-500">
-            Estado de la fuente de datos, cobertura temporal de la analítica, operación del recolector, caché del BFF y
+            Estado de la fuente de datos, actividad de la analítica, operación del recolector, caché del BFF y
             advertencias metodológicas para interpretar correctamente los datos.
           </p>
         </div>
@@ -159,39 +149,10 @@ export default function DatosPage() {
       )}
 
       <div className="grid gap-4 xl:grid-cols-3">
-        {/* Cobertura analítica */}
-        <Panel eyebrow="Analítica de mercado" title="Cobertura analítica" icon={Gauge}>
+        {/* Actividad analítica */}
+        <Panel eyebrow="Analítica de mercado" title="Actividad analítica" icon={Gauge}>
           {analytics ? (
             <div className="space-y-4">
-              {!analytics.historical_complete ? (
-                <div className="flex items-start gap-2 rounded-lg border border-amber/30 bg-amber/[0.07] px-3 py-2.5 text-[11.5px] leading-relaxed text-amber-soft">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  <div>
-                    <span className="font-medium">Histórico incompleto.</span> La analítica solo tiene {loadedMonths} meses cargados
-                    dentro de un rango que abarca {totalMonthsRange ?? '—'} meses. No asumas series continuas ni compares períodos
-                    sin validar la cobertura real.
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-400/[0.06] px-3 py-2.5 text-[11.5px] text-emerald-200">
-                  <CheckCircle2 className="h-3.5 w-3.5" /> Histórico marcado como completo por la fuente.
-                </div>
-              )}
-
-              <div>
-                <div className="mb-2 flex items-center justify-between text-[11.5px]">
-                  <span className="text-mist-400">Cobertura del rango</span>
-                  <span className="nums font-mono text-mist-100">
-                    {loadedMonths} / {totalMonthsRange ?? '—'} meses · {fmtPct(coveragePct)}
-                  </span>
-                </div>
-                <ProgressBar value={coveragePct} color={analytics.historical_complete ? 'var(--chart-green)' : 'var(--chart-gold)'} />
-                <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-mist-500">
-                  <span>{analytics.coverage.desde}</span>
-                  <span>{analytics.coverage.hasta}</span>
-                </div>
-              </div>
-
               <dl className="grid grid-cols-2 gap-2.5">
                 <InlineStat label="Meses cargados" value={loadedMonths} hint="meses distintos con agregados" />
                 <InlineStat label="Estado" value={analytics.enabled ? 'Activo' : 'Inactivo'} hint="servicio de analítica" />
@@ -206,18 +167,11 @@ export default function DatosPage() {
                     {analytics.backfill_next ? `${analytics.backfill_next} → ${analytics.backfill_until ?? '—'}` : 'Sin pendientes'}
                   </span>
                 </div>
-                <div className="flex items-start justify-between gap-3">
-                  <span className="text-mist-500">¿Histórico completo?</span>
-                  <Badge className={analytics.historical_complete ? 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300' : 'border-amber-400/40 bg-amber-400/10 text-amber-300'}>
-                    {analytics.historical_complete ? 'Sí' : 'No'}
-                  </Badge>
-                </div>
               </div>
 
               <p className="text-[10.5px] leading-relaxed text-mist-500">
-                <span className="text-mist-400">Nota:</span> «coverage.desde» y «coverage.hasta» son el mínimo y máximo de meses
-                cargados, no garantizan continuidad. La analítica se reconstruye mes a mes; las tareas de actualización masiva
-                requieren permisos de escritura que esta aplicación no utiliza.
+                La analítica se reconstruye mes a mes; las tareas de actualización masiva requieren permisos de escritura que
+                esta aplicación no utiliza.
               </p>
             </div>
           ) : (
@@ -514,7 +468,7 @@ export default function DatosPage() {
               <AlertTriangle className="h-3.5 w-3.5" /> Advertencias de interpretación
             </div>
             <ul className="list-disc space-y-1.5 pl-4 text-[11px] leading-relaxed text-mist-400">
-              <li>La analítica se calcula sobre meses agregados y puede estar incompleta; revisa cobertura y «historical_complete».</li>
+              <li>La analítica se calcula sobre meses agregados.</li>
               <li>«Envíos», «unidades» y «participación» representan despachos observados en el mercado, no ventas al consumidor, inventario ni facturación.</li>
               <li>En rankings de producto las unidades de envío no están disponibles: el agregado mensual no conserva envíos únicos por producto.</li>
               <li>El riesgo de fuga y la cadencia son aproximados (unidad mensual), no fechas exactas de compra.</li>

@@ -130,6 +130,16 @@ export function unreadNotificationCount(tenantId: string, userId: string): numbe
   return store.items.filter((item) => item.tenantId === tenantId && item.userId === userId && !item.readAt).length;
 }
 
+export function hasNotificationSince(tenantId: string, userId: string, title: string, sinceIso: string): boolean {
+  return store.items.some(
+    (item) =>
+      item.tenantId === tenantId &&
+      item.userId === userId &&
+      item.title === title &&
+      item.createdAt >= sinceIso,
+  );
+}
+
 export function markNotificationRead(tenantId: string, userId: string, id: string): NotificationRecord | null {
   const item = store.items.find((entry) => entry.id === id && entry.tenantId === tenantId && entry.userId === userId);
   if (!item) return null;

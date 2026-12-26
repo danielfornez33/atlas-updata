@@ -275,7 +275,7 @@ export default function OportunidadesPage() {
             <EmptyState
               icon={Crosshair}
               title="Sin oportunidades detectadas en la zona"
-              description="No hay farmacias activas de la misma ciudad/estado sin relación reciente con este origen. Prueba con otra empresa o revisa la cobertura de la analítica."
+              description="No hay farmacias activas de la misma ciudad/estado sin relación reciente con este origen. Prueba con otra empresa o amplía los filtros."
             />
           ) : (
             <>

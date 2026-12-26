@@ -173,7 +173,7 @@ export async function getVisitadoresRanking(): Promise<VisitadoresRanking> {
     const totalEnvios = activeRows.reduce((sum, row) => sum + row.envios, 0);
     const totalUnidades = activeRows.reduce((sum, row) => sum + row.unidades, 0);
     const warnings: string[] = [];
-    if (failures > 0) warnings.push(`No se pudo consultar ${failures} lote(s) de actividad; el ranking puede estar incompleto.`);
+    if (failures > 0) warnings.push(`No se pudo consultar ${failures} lote(s) de actividad; el ranking muestra los datos disponibles.`);
     return {
       summary: {
         totalVisitadores: total,

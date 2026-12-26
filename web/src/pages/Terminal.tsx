@@ -24,7 +24,6 @@ import { cn, fmtCompact, fmtDate, fmtDec, fmtInt, fmtPct, fmtShare, monthLabel, 
 import { summarizeOverview, type MonthSummary } from '../lib/market';
 import type { TerminalData } from '../lib/types';
 import {
-  Badge,
   Delta,
   EmptyState,
   ErrorBlock,
@@ -188,18 +187,6 @@ export default function TerminalPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {status && (
-            <Badge
-              className={
-                status.historical_complete
-                  ? 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300'
-                  : 'border-amber-400/40 bg-amber-400/10 text-amber-300'
-              }
-              dot={status.historical_complete ? 'var(--chart-green)' : 'var(--chart-gold)'}
-            >
-              {status.historical_complete ? 'Histórico completo' : `Cobertura parcial · ${Number(status.coverage.meses)} meses`}
-            </Badge>
-          )}
           <Segmented
             value={String(meses)}
             onChange={(value) => setMeses(Number(value))}
@@ -249,18 +236,11 @@ export default function TerminalPage() {
           tone="amber"
         />
         <StatCard
-          label="Cobertura analítica"
+          label="Período analizado"
           value={status ? `${Number(status.coverage.meses)} meses` : '—'}
-          sub={
-            status ? (
-              <span className={status.historical_complete ? '' : 'text-amber-soft'}>
-                {monthLabel(status.coverage.desde)} → {monthLabel(status.coverage.hasta)}
-                {status.historical_complete ? '' : ' · histórico parcial'}
-              </span>
-            ) : undefined
-          }
+          sub={status ? `${monthLabel(status.coverage.desde)} → ${monthLabel(status.coverage.hasta)}` : undefined}
           icon={Database}
-          tone={status && !status.historical_complete ? 'amber' : 'signal'}
+          tone="signal"
         />
       </div>
 
@@ -287,7 +267,7 @@ export default function TerminalPage() {
             <EmptyState
               icon={Activity}
               title="Sin serie analítica disponible"
-              description="La API no devolvió meses para el período solicitado. Revisa la cobertura en Datos & cobertura."
+              description="La API no devolvió meses para el período solicitado. Prueba con otro rango de meses."
             />
           ) : (
             <div className="h-[290px] w-full">
@@ -541,8 +521,7 @@ export default function TerminalPage() {
         </span>
         <span className="max-w-4xl">
           «Envíos», «unidades» y «participación» representan despachos observados en el mercado; no equivalen a ventas al
-          consumidor, inventario ni facturación real. Los meses del agregado analítico pueden ser parciales. Scores y tiers
-          miden actividad observada, no riesgo crediticio.{' '}
+          consumidor, inventario ni facturación real. Scores y tiers miden actividad observada, no riesgo crediticio.{' '}
           {data?.generatedAt && <span className="text-mist-600">Generado {timeAgo(data.generatedAt)}.</span>}
         </span>
       </div>

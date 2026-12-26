@@ -801,7 +801,7 @@ function ChurnTab({
 /* Caídas de producto                                                  */
 /* ------------------------------------------------------------------ */
 
-function CaidasTab({ navigate, initialCod }: { navigate: (to: string) => void; initialCod: string }) {
+function CaidasTab({ initialCod }: { initialCod: string }) {
   const [codes, setCodes] = useState<string[]>(initialCod ? [initialCod] : []);
   const [role, setRole] = useState<Role>('ORIGEN');
   const [ventana, setVentana] = useState(3);
@@ -920,30 +920,8 @@ function CaidasTab({ navigate, initialCod }: { navigate: (to: string) => void; i
         <EmptyState icon={Package} title="Sin respuesta de la API" />
       ) : (
         <>
-          {data.complete ? (
-            <div className="flex w-full items-start gap-2.5 rounded-lg border border-emerald-400/30 bg-emerald-400/[0.06] px-4 py-3 text-[12px] leading-relaxed text-emerald-200">
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-              <div>
-                <span className="font-medium">Cobertura completa en ambos períodos.</span> Los resultados son aptos para generar
-                alertas de caída de producto.
-              </div>
-            </div>
-          ) : (
-            <div className="flex w-full items-start gap-2.5 rounded-lg border border-amber/35 bg-amber/[0.07] px-4 py-3 text-[12px] leading-relaxed text-amber-soft">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <div>
-                <span className="font-medium">Cobertura incompleta.</span> Falta cobertura en alguno de los dos períodos
-                comparados; no generes alertas concluyentes con estos resultados. Revisa la cobertura analítica en{' '}
-                <button type="button" className="underline underline-offset-2" onClick={() => navigate('/datos')}>
-                  Datos &amp; cobertura
-                </button>
-                .
-              </div>
-            </div>
-          )}
-
           <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-            <StatCard label="Productos en la ventana" value={fmtInt(items.length)} sub={data.coverage?.meses ? `${data.coverage.meses} meses de cobertura` : 'según cobertura disponible'} icon={Package} tone="signal" />
+            <StatCard label="Productos en la ventana" value={fmtInt(items.length)} sub={data.coverage?.meses ? `${data.coverage.meses} meses analizados` : 'ventana analizada'} icon={Package} tone="signal" />
             <StatCard label="Productos en caída" value={fmtInt(declines.length)} sub="variación negativa entre ventanas" icon={TrendingDown} tone="neg" />
             <StatCard label="Nuevos / sin base" value={fmtInt(newOnes.length)} sub="sin unidades en la ventana previa" icon={Info} tone="amber" />
             <StatCard
@@ -1040,8 +1018,7 @@ function CaidasTab({ navigate, initialCod }: { navigate: (to: string) => void; i
               </div>
             )}
             <div className="border-t border-line px-4 py-3 text-[10.5px] leading-relaxed text-mist-500">
-              {data.methodology ??
-                'Compara dos ventanas consecutivas de meses completos excluyendo el mes actual. Volumen = despachos del mercado, no ventas al consumidor. Si la cobertura es incompleta no deben generarse alertas.'}
+              Compara dos ventanas consecutivas de meses completos excluyendo el mes actual. Volumen = despachos del mercado, no ventas al consumidor.
               {data.coverage?.envios_recientes !== undefined ? ` Envíos recientes considerados: ${fmtInt(data.coverage.envios_recientes)}.` : ''}
             </div>
           </Panel>
@@ -1118,7 +1095,7 @@ export default function RiesgoPage() {
       {tab === 'nodos' && <NodosTab navigate={navigate} />}
       {tab === 'monopolio' && <MonopolioTab navigate={navigate} />}
       {tab === 'churn' && <ChurnTab navigate={navigate} initialCod={cod} onCodChange={(value) => patch({ cod: value })} />}
-      {tab === 'caidas' && <CaidasTab navigate={navigate} initialCod={cod} />}
+      {tab === 'caidas' && <CaidasTab initialCod={cod} />}
     </div>
   );
 }

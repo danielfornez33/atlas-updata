@@ -878,8 +878,8 @@ export default function GerenciaPage() {
           <p className="flex items-start gap-1.5 text-[10.5px] leading-relaxed text-mist-500">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             Los indicadores de ventas, cartera e inventario provienen del snapshot normalizado del ERP ({data.integration.source === 'demo' ? 'datos demo' : `versión ${data.integration.version}`}
-            {data.integration.lastSyncAt ? `, sincronizado ${fmtDate(data.integration.lastSyncAt, true)}` : ''}). Las cifras de mercado son señales de actividad observada y
-            pueden estar incompletas; complementan, no sustituyen, la contabilidad de la droguería.
+            {data.integration.lastSyncAt ? `, sincronizado ${fmtDate(data.integration.lastSyncAt, true)}` : ''}). Las cifras de mercado son señales de
+            actividad observada; complementan, no sustituyen, la contabilidad de la droguería.
           </p>
         </>
       ) : (

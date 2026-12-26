@@ -17,7 +17,7 @@ export function TickerBar() {
     );
   }
 
-  const { latest, prev, resumen, status } = ticker;
+  const { latest, prev, resumen } = ticker;
   const change = (curr?: number, before?: number) =>
     curr !== undefined && before !== undefined && before > 0 ? ((curr - before) / before) * 100 : null;
 
@@ -46,16 +46,6 @@ export function TickerBar() {
       label: 'Envíos históricos',
       value: fmtCompact(resumen.envios),
       extra: <span className="text-[11px] text-mist-500">desde {fmtDate(resumen.fecha_min)}</span>,
-    },
-    {
-      label: 'Cobertura analítica',
-      value: `${status.coverage.meses} meses cargados`,
-      extra: (
-        <span className={status.historical_complete ? 'text-pos' : 'text-amber-soft'}>
-          {status.historical_complete ? 'histórico completo' : 'histórico parcial'}
-        </span>
-      ),
-      accent: true,
     },
     {
       label: 'Último registro',

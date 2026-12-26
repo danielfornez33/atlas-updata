@@ -503,8 +503,8 @@ Revision` y `Medicina Veterinaria`.
 - **Relación comercial**: al seleccionar un visitador se consulta el grafo de contrapartes como destino en los últimos
   12 meses y se agrupa en **Droguerías y canal de distribución** (droguerías, distribuidores, operadores logísticos,
   almacenes y centros de distribución) y **Laboratorios y otros** (laboratorios, casas de representación, etc.), con
-  envíos, unidades, tipo, estado y enlace a la ficha de cada contraparte. Se indica que la relación es actividad
-  observada y puede estar incompleta.
+  envíos, unidades, tipo, estado y enlace a la ficha de cada contraparte. La relación corresponde a actividad
+  observada en la ventana consultada.
 - **API**: `GET /api/visitadores/ranking` y `GET /api/visitadores/:cod` (rate limit 60–120/min, permiso
   `opportunities.view`).
 
@@ -586,7 +586,8 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 ### Notificaciones y webhooks
 
 - **Notificaciones** (`/api/notifications`, `read-all`, `/:id/read`): campana en la barra superior con contador, lectura y
-  enlaces directos. Se generan por fallos de sincronización ERP y avisos operativos.
+  enlaces directos. Se generan por fallos de sincronización ERP, avisos operativos y cobertura analítica parcial (este último
+  aviso se crea solo para superadministradores, como máximo una vez al día).
 - **Notificaciones Push Web (VAPID)**: la campana permite activar avisos push en el dispositivo; se generan claves VAPID
   automáticamente en `server/data/vapid.json` o se configuran con `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`/`VAPID_SUBJECT`.
   Endpoints: `GET /api/push/public-key`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`. El service worker
@@ -865,8 +866,9 @@ internamente a los nombres de la fuente). El frontend nunca envía ni ve la clav
 
 ## Advertencias de interpretación
 
-- La analítica se calcula sobre **meses agregados** y puede estar incompleta. Revisa `coverage`, `historical_complete` y la
-  serie antes de concluir tendencias. La cobertura actual es parcial (6 meses cargados en un rango 2018-02 → 2026-12).
+- La analítica se calcula sobre **meses agregados**. Cuando la fuente reporta cobertura parcial, el software no muestra
+  advertencias al respecto en la interfaz: se envía una notificación interna únicamente a los superadministradores (una vez
+  al día) y el detalle técnico permanece en el API para diagnóstico.
 - **Envíos**, **unidades** y **participación** representan despachos observados en el mercado; no equivalen a ventas al
   consumidor, inventario ni facturación.
 - En rankings de producto las unidades de envío no están disponibles: el agregado mensual no conserva envíos únicos por

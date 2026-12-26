@@ -773,8 +773,7 @@ export default function VisitadoresPage() {
                         <p className="flex items-start gap-1.5 border-t border-line pt-2.5 text-[10.5px] leading-relaxed text-mist-500">
                           <Info className="mt-0.5 h-3 w-3 shrink-0" />
                           La relación comercial se calcula con los envíos observados hacia el visitador como destino en los últimos{' '}
-                          {ranking.summary.ventanaMeses} meses y puede estar incompleta. No equivale a una relación laboral vigente;
-                          valida antes de contactar.
+                          {ranking.summary.ventanaMeses} meses. No equivale a una relación laboral vigente; valida antes de contactar.
                         </p>
                       </>
                     )}

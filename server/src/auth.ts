@@ -52,8 +52,8 @@ export const PERMISSIONS: PermissionDef[] = [
   { key: 'admin.users.manage', module: 'Administración', label: 'Gestionar usuarios', description: 'Crear, editar, desactivar o eliminar usuarios y sus permisos.' },
   { key: 'admin.roles.manage', module: 'Administración', label: 'Gestionar roles', description: 'Editar los permisos de los roles del sistema.' },
   { key: 'admin.audit.view', module: 'Administración', label: 'Ver registro de actividad', description: 'Consultar la auditoría de accesos y cambios.' },
-  { key: 'admin.billing.view', module: 'Administración', label: 'Ver créditos y consumo', description: 'Consultar planes, billeteras, consumo de créditos y salvaguardas del equipo.' },
-  { key: 'admin.billing.manage', module: 'Administración', label: 'Gestionar créditos y planes', description: 'Asignar planes, bonificar créditos, reiniciar ciclos y ajustar tarifas de datos.' },
+  { key: 'admin.credits.view', module: 'Administración', label: 'Ver licencia y consumo', description: 'Consultar la licencia de la organización, usuarios activos, consumo diario de créditos y salvaguardas.' },
+  { key: 'admin.credits.manage', module: 'Administración', label: 'Gestionar créditos y tarifas', description: 'Reiniciar el consumo diario de créditos y ajustar las tarifas de datos. La licencia solo la edita el superadministrador.' },
   { key: 'admin.integrations.view', module: 'Administración', label: 'Ver integraciones ERP', description: 'Consultar el estado de la integración con el ERP de la droguería, origen configurado y metadatos del snapshot.' },
   { key: 'admin.integrations.manage', module: 'Administración', label: 'Gestionar integraciones ERP', description: 'Configurar la droguería, generar o rotar la clave de integración, cargar datos demo y sincronizar con el ERP.' },
 ];
@@ -175,7 +175,7 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const COOKIE_NAME = 'atlas_session';
 
 function defaultRoles(): RoleRecord[] {
-  const gerente = ALL_PERMISSIONS.filter((key) => !key.startsWith('admin.') || key === 'admin.billing.view');
+  const gerente = ALL_PERMISSIONS.filter((key) => !key.startsWith('admin.') || key === 'admin.credits.view');
   const supervisor = [
     'dashboard.view',
     'screener.view',
@@ -295,11 +295,38 @@ function freshStore(): AuthStore {
   return { roles: defaultRoles(), users: seedUsers(), sessions: [], audit: [], loginChallenges: [] };
 }
 
+const RENAMED_PERMISSIONS: Record<string, string> = {
+  'admin.billing.view': 'admin.credits.view',
+  'admin.billing.manage': 'admin.credits.manage',
+};
+
+function migratePermissionList(input: unknown): string[] {
+  const raw = Array.isArray(input) ? input : [];
+  const migrated = raw.map((value) => RENAMED_PERMISSIONS[String(value)] ?? String(value));
+  return [...new Set(migrated.filter((permission) => PERMISSION_SET.has(permission)))];
+}
+
+function migrateOverrides(input: unknown): UserOverrides {
+  const raw = (input ?? {}) as { allow?: unknown; deny?: unknown };
+  const deny = migratePermissionList(raw.deny);
+  const allow = migratePermissionList(raw.allow).filter((permission) => !deny.includes(permission));
+  return { allow, deny };
+}
+
 function normalizeStore(input: unknown): AuthStore {
   const parsed = input && typeof input === 'object' ? (input as Partial<AuthStore>) : {};
+  const rawRoles = Array.isArray(parsed.roles) && parsed.roles.length ? parsed.roles : defaultRoles();
+  const roles = rawRoles.map((role) => ({
+    ...role,
+    permissions: role.id === 'superadmin' ? [...ALL_PERMISSIONS] : migratePermissionList(role.permissions),
+  }));
+  const users = (Array.isArray(parsed.users) ? parsed.users : []).map((user) => ({
+    ...user,
+    overrides: user.roleId === 'superadmin' ? { allow: [], deny: [] } : migrateOverrides(user.overrides),
+  }));
   const store: AuthStore = {
-    roles: Array.isArray(parsed.roles) && parsed.roles.length ? parsed.roles : defaultRoles(),
-    users: Array.isArray(parsed.users) ? parsed.users : [],
+    roles,
+    users,
     sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
     audit: Array.isArray(parsed.audit) ? parsed.audit : [],
     loginChallenges: Array.isArray(parsed.loginChallenges) ? parsed.loginChallenges : [],
@@ -786,6 +813,8 @@ export async function inviteUser(
   const tenant = tenants.getTenant(tenantId);
   if (!tenant) throw new HttpError(422, 'La organización (tenant) indicada no existe.');
   if (!tenant.active) throw new HttpError(403, 'La organización indicada está inactiva.');
+  const willBeActive = input.active === undefined ? true : Boolean(input.active);
+  if (willBeActive) tenants.assertUserLimit(tenantId, countActiveTenantUsers(tenantId) + 1);
   const overrides = sanitizeOverrides(input.overrides);
   const token = generateRawToken();
   const now = new Date().toISOString();
@@ -799,7 +828,7 @@ export async function inviteUser(
     passwordSalt: salt,
     roleId,
     tenantId,
-    active: input.active === undefined ? true : Boolean(input.active),
+    active: willBeActive,
     overrides: roleId === 'superadmin' ? { allow: [], deny: [] } : overrides,
     createdAt: now,
     updatedAt: now,
@@ -835,6 +864,7 @@ export function acceptInvitation(tokenInput: string, newPassword: string): Publi
     throw new HttpError(422, 'La invitación es inválida o venció. Solicita una nueva invitación.');
   }
   validatePassword(newPassword);
+  if (!record.active) tenants.assertUserLimit(record.tenantId, countActiveTenantUsers(record.tenantId, record.id) + 1);
   const { hash, salt } = hashPassword(newPassword);
   record.passwordHash = hash;
   record.passwordSalt = salt;
@@ -1029,6 +1059,10 @@ function countActiveSuperadmins(): number {
   return store.users.filter((u) => u.active && u.roleId === 'superadmin').length;
 }
 
+function countActiveTenantUsers(tenantId: string, excludeId?: string): number {
+  return store.users.filter((u) => u.tenantId === tenantId && u.active && u.id !== excludeId).length;
+}
+
 export function listUsers(tenantId?: string): PublicUser[] {
   return store.users
     .filter((u) => !tenantId || u.tenantId === tenantId)
@@ -1056,6 +1090,8 @@ export function createUser(input: Record<string, unknown>, actor: PublicUser): P
   const tenant = tenants.getTenant(tenantId);
   if (!tenant) throw new HttpError(422, 'La organización (tenant) indicada no existe.');
   if (!tenant.active) throw new HttpError(403, 'La organización indicada está inactiva.');
+  const willBeActive = input.active === undefined ? true : Boolean(input.active);
+  if (willBeActive) tenants.assertUserLimit(tenantId, countActiveTenantUsers(tenantId) + 1);
   const overrides = sanitizeOverrides(input.overrides);
   const now = new Date().toISOString();
   const { hash, salt } = hashPassword(password);
@@ -1067,7 +1103,7 @@ export function createUser(input: Record<string, unknown>, actor: PublicUser): P
     passwordSalt: salt,
     roleId,
     tenantId,
-    active: input.active === undefined ? true : Boolean(input.active),
+    active: willBeActive,
     overrides: roleId === 'superadmin' ? { allow: [], deny: [] } : overrides,
     createdAt: now,
     updatedAt: now,
@@ -1086,6 +1122,10 @@ export function updateUser(id: string, patch: Record<string, unknown>, actor: Pu
 
   const nextRoleId = patch.roleId !== undefined ? validateRole(patch.roleId) : record.roleId;
   const nextActive = patch.active !== undefined ? Boolean(patch.active) : record.active;
+
+  if (!record.active && nextActive) {
+    tenants.assertUserLimit(record.tenantId, countActiveTenantUsers(record.tenantId, record.id) + 1);
+  }
 
   if (record.roleId === 'superadmin' && record.active && !(nextRoleId === 'superadmin' && nextActive)) {
     if (countActiveSuperadmins() <= 1) {

@@ -94,7 +94,7 @@ function AuthGate() {
           <Route
             path="admin"
             element={
-              <RequirePermission permission={['admin.users.view', 'admin.users.manage', 'admin.roles.manage', 'admin.audit.view', 'admin.billing.view', 'admin.billing.manage', 'admin.integrations.view', 'admin.integrations.manage']}>
+              <RequirePermission permission={['admin.users.view', 'admin.users.manage', 'admin.roles.manage', 'admin.audit.view', 'admin.credits.view', 'admin.credits.manage', 'admin.integrations.view', 'admin.integrations.manage']}>
                 <AdminPage />
               </RequirePermission>
             }

@@ -17,14 +17,14 @@ export function buildOpenApiSpec() {
       title: 'Updata API',
       version: '1.0.0',
       description:
-        'API REST de Updata para inteligencia comercial, créditos compartidos, datos ERP, tasas BCV y asistente IA por organización. Autenticación con claves Bearer upd_live_… o encabezado x-api-key. También acepta sesión web por cookie para rutas /api/*.',
+        'API REST de Updata para inteligencia comercial, licencias manuales con créditos diarios por usuario, datos ERP, tasas BCV y asistente IA por organización. Autenticación con claves Bearer upd_live_… o encabezado x-api-key. También acepta sesión web por cookie para rutas /api/*.',
     },
     servers: [{ url: `${process.env.APP_PUBLIC_URL || `http://localhost:${port}`}/api`, description: 'BFF local' }],
     tags: [
       { name: 'Sistema', description: 'Estado y documentación' },
       { name: 'API v1', description: 'API pública autenticada por clave con scopes' },
       { name: 'Autenticación', description: 'Sesión web, recuperación y 2FA' },
-      { name: 'Facturación', description: 'Suscripción, facturas y pagos' },
+      { name: 'Administración', description: 'Organizaciones, licencias, usuarios y créditos diarios' },
       { name: 'Webhooks', description: 'Suscripciones de eventos salientes' },
     ],
     components: {
@@ -93,9 +93,44 @@ export function buildOpenApiSpec() {
       '/ai/chat': { post: { tags: ['Sistema'], summary: 'Consulta en lenguaje natural', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Respuesta') } } },
       '/ai/history': { get: { tags: ['Sistema'], summary: 'Historial de conversación IA', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Mensajes') } } },
       '/notifications': { get: { tags: ['Sistema'], summary: 'Notificaciones del usuario', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Notificaciones') } } },
-      '/billing/summary': { get: { tags: ['Facturación'], summary: 'Suscripción, facturas y pagos de la organización', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Resumen') } } },
-      '/billing/change-plan': { post: { tags: ['Facturación'], summary: 'Genera factura de cambio/renovación de plan', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Factura') } } },
-      '/billing/invoices/{id}/payments': { post: { tags: ['Facturación'], summary: 'Reporta pago de una factura', security: [{ CookieSession: [] }], parameters: [pathParam('id')], responses: { '200': jsonResponse('Pago reportado') } } },
+      '/admin/tenants': {
+        get: { tags: ['Administración'], summary: 'Lista organizaciones y licencia sugerida', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Organizaciones') } },
+        post: {
+          tags: ['Administración'],
+          summary: 'Crea una organización con licencia manual (usuarios y créditos diarios por usuario)',
+          security: [{ CookieSession: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['name'],
+                  properties: {
+                    name: { type: 'string' },
+                    slug: { type: 'string' },
+                    maxUsers: { type: 'integer', minimum: 1, maximum: 500 },
+                    dailyCreditsPerUser: { type: 'integer', minimum: 1, maximum: 10000 },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '201': jsonResponse('Organización creada'), '422': jsonResponse('Datos inválidos') },
+        },
+      },
+      '/admin/tenants/{id}/license': {
+        patch: {
+          tags: ['Administración'],
+          summary: 'Ajusta la licencia manual de una organización',
+          security: [{ CookieSession: [] }],
+          parameters: [pathParam('id')],
+          responses: { '200': jsonResponse('Licencia actualizada'), '422': jsonResponse('Datos inválidos') },
+        },
+      },
+      '/admin/credits': { get: { tags: ['Administración'], summary: 'Licencia, consumo diario por usuario, tarifas y salvaguardas', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Resumen de licencia y créditos') } } },
+      '/admin/credits/company': { patch: { tags: ['Administración'], summary: 'Reinicia el consumo diario de la organización', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Consumo reiniciado') } } },
+      '/admin/credits/costs': { patch: { tags: ['Administración'], summary: 'Actualiza tarifas de créditos por dato', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Tarifas actualizadas') } } },
       '/admin/webhooks': { get: { tags: ['Webhooks'], summary: 'Lista webhooks de la organización', security: [{ CookieSession: [] }], responses: { '200': jsonResponse('Webhooks') } } },
       '/admin/webhooks/{id}/test': { post: { tags: ['Webhooks'], summary: 'Envía evento de prueba', security: [{ CookieSession: [] }], parameters: [pathParam('id')], responses: { '200': jsonResponse('Entrega') } } },
     },

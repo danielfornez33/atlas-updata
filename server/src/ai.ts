@@ -133,13 +133,11 @@ export interface AiErpContext {
 export interface AiChatContext {
   organization: { id: string; name: string; slug: string };
   credits: {
-    planName: string;
-    planPriceUsd: number;
-    included: number;
-    bonus: number;
-    used: number;
-    remaining: number;
-    dailyRevealLimit: number;
+    licenseMaxUsers: number;
+    dailyCreditsPerUser: number;
+    usedToday: number;
+    remainingToday: number;
+    revealsToday: number;
     dailyExportRows: number;
     dailyCatalogRows: number;
     todayReveals: number;
@@ -444,7 +442,7 @@ function formatContextForModel(context: AiChatContext, canSeeErp: boolean): stri
   const lines: string[] = [];
   lines.push(`ORGANIZACIÓN: ${context.organization.name}`);
   lines.push(
-    `PLAN Y CRÉDITOS: plan ${c.planName} (USD ${c.planPriceUsd}/mes); créditos disponibles ${c.remaining} de ${c.included + c.bonus} (incluidos ${c.included}, bono ${c.bonus}, usados ${c.used}); hoy ${c.todayReveals}/${c.dailyRevealLimit} revelaciones, ${c.todayCatalogRows}/${c.dailyCatalogRows} filas de catálogo y ${c.todayExportRows}/${c.dailyExportRows} filas exportadas; costo en créditos por dato: correo ${c.costs.email}, teléfono ${c.costs.telefonos}, dirección ${c.costs.direccion}, contacto ${c.costs.contacto}, pack ${c.costs.pack} (los visitadores médicos cuestan ×2).`,
+    `LICENCIA Y CRÉDITOS: licencia manual con ${c.licenseMaxUsers} usuario(s) y ${c.dailyCreditsPerUser} créditos diarios por usuario; este usuario consumió hoy ${c.usedToday} y le quedan ${c.remainingToday} créditos diarios (${c.revealsToday} revelaciones propias hoy); total de la organización hoy: ${c.todayReveals} revelaciones, ${c.todayCatalogRows}/${c.dailyCatalogRows} filas de catálogo y ${c.todayExportRows}/${c.dailyExportRows} filas exportadas; costo en créditos por dato: correo ${c.costs.email}, teléfono ${c.costs.telefonos}, dirección ${c.costs.direccion}, contacto ${c.costs.contacto}, pack ${c.costs.pack} (los visitadores médicos cuestan ×2).`,
   );
   const r = context.rates;
   const rateParts: string[] = [];
@@ -600,7 +598,7 @@ function localAnswer(question: string, context: AiChatContext): string {
   if (mentions(/^(hola|buenos dias|buenas tardes|buenas noches|gracias|ok)\b/) || mentions(/que puedes|ayuda|como funciona/)) {
     return [
       `Hola. Soy el asistente de ${context.organization.name}. Puedo responder en lenguaje natural con los datos de tu organización.`,
-      `- Créditos y plan: saldo compartido, límites y costos por dato.`,
+      `- Licencia y créditos: límite diario por usuario, consumo de hoy y costos por dato.`,
       `- Tasas oficiales BCV de Dólar y Euro.`,
       full
         ? '- Tablero gerencial: ventas, cobranza, cartera vencida, farmacias, vendedores, productos, inventario y alertas.'
@@ -611,9 +609,9 @@ function localAnswer(question: string, context: AiChatContext): string {
 
   if (mentions(/credito|creditos|saldo|plan|bolsa|cuanto (nos )?queda|disponible/)) {
     return [
-      `Plan ${c.planName} ($${c.planPriceUsd}/mes) de ${context.organization.name}.`,
-      `Créditos disponibles: ${fmtInt(c.remaining)} de ${fmtInt(c.included + c.bonus)} (incluidos ${fmtInt(c.included)}${c.bonus > 0 ? ` + bono ${fmtInt(c.bonus)}` : ''}, usados ${fmtInt(c.used)}).`,
-      `Hoy: ${fmtInt(c.todayReveals)}/${fmtInt(c.dailyRevealLimit)} revelaciones, ${fmtInt(c.todayCatalogRows)}/${fmtInt(c.dailyCatalogRows)} filas de catálogo y ${fmtInt(c.todayExportRows)}/${fmtInt(c.dailyExportRows)} filas exportadas.`,
+      `Licencia de ${context.organization.name}: ${fmtInt(c.licenseMaxUsers)} usuario(s) y ${fmtInt(c.dailyCreditsPerUser)} créditos diarios por usuario.`,
+      `Tu consumo de hoy: ${fmtInt(c.usedToday)} de ${fmtInt(c.dailyCreditsPerUser)} créditos (te quedan ${fmtInt(c.remainingToday)}); ${fmtInt(c.revealsToday)} revelación(es) propia(s).`,
+      `Organización hoy: ${fmtInt(c.todayReveals)} revelaciones, ${fmtInt(c.todayCatalogRows)}/${fmtInt(c.dailyCatalogRows)} filas de catálogo y ${fmtInt(c.todayExportRows)}/${fmtInt(c.dailyExportRows)} filas exportadas.`,
       `Costos base por dato: correo ${c.costs.email}, teléfono ${c.costs.telefonos}, dirección ${c.costs.direccion}, contacto ${c.costs.contacto}, pack ${c.costs.pack} créditos (los visitadores médicos cuestan ×2).`,
     ].join('\n');
   }
@@ -633,9 +631,9 @@ function localAnswer(question: string, context: AiChatContext): string {
 
   if (!full) {
     if (mentions(/venta|factur|pedido|ingreso|cartera|cobr|deuda|farmacia|cliente|inventario|stock|vendedor|zona/)) {
-      return 'Tu rol no tiene permiso para ver el tablero gerencial (ventas, cartera, inventario y clientes), por lo que no puedo responder con esas cifras. Puedo ayudarte con créditos, plan y tasas BCV.';
+      return 'Tu rol no tiene permiso para ver el tablero gerencial (ventas, cartera, inventario y clientes), por lo que no puedo responder con esas cifras. Puedo ayudarte con la licencia, tus créditos diarios y las tasas BCV.';
     }
-    return `Con tu rol puedo consultar el plan y créditos de ${context.organization.name} y las tasas BCV. El tablero gerencial requiere el permiso crm.view_all.`;
+    return `Con tu rol puedo consultar la licencia y tus créditos diarios de ${context.organization.name} y las tasas BCV. El tablero gerencial requiere el permiso crm.view_all.`;
   }
 
   const prefix = demoPrefix(context);

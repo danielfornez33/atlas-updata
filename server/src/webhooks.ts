@@ -16,10 +16,6 @@ export interface WebhookEventDef {
 }
 
 export const WEBHOOK_EVENTS: WebhookEventDef[] = [
-  { key: 'payment.reported', label: 'Pago reportado por un cliente' },
-  { key: 'payment.approved', label: 'Pago aprobado' },
-  { key: 'payment.rejected', label: 'Pago rechazado' },
-  { key: 'invoice.created', label: 'Factura creada' },
   { key: 'erp.sync.ok', label: 'Sincronización ERP exitosa' },
   { key: 'erp.sync.error', label: 'Error de sincronización ERP' },
   { key: 'user.invited', label: 'Usuario invitado' },

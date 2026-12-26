@@ -724,23 +724,10 @@ export interface AuditEntry {
 }
 
 
-/* ------------------------- Créditos / planes --------------------- */
+/* ------------------------- Licencia / créditos ------------------- */
 
 export type PremiumField = 'email' | 'telefonos' | 'direccion' | 'contacto';
 export type RevealRequest = PremiumField | 'pack';
-
-export interface PlanDef {
-  id: string;
-  name: string;
-  tagline: string;
-  priceUsd: number;
-  monthlyCredits: number;
-  dailyRevealLimit: number;
-  dailyExportRows: number;
-  dailyCatalogRows: number;
-  seats: number | null;
-  features: string[];
-}
 
 export interface CreditTransaction {
   id: string;
@@ -748,7 +735,7 @@ export interface CreditTransaction {
   tenantId?: string;
   userId: string;
   userName: string;
-  type: 'reveal' | 'grant' | 'plan' | 'reset' | 'export';
+  type: 'reveal' | 'grant' | 'plan' | 'reset' | 'export' | 'config';
   credits: number;
   detail: string;
   traceId?: string;
@@ -763,16 +750,18 @@ export interface CostTable {
 }
 
 export interface WalletSummary {
-  plan: PlanDef;
-  plans: PlanDef[];
-  credits: { included: number; bonus: number; used: number; remaining: number };
+  license: TenantLicense;
+  credits: { dailyLimit: number; usedToday: number; remainingToday: number; revealsToday: number };
   costs: CostTable;
   costMultipliers: { visitadoresMedicos: number };
-  pooled: boolean;
-  payer: 'drogueria';
-  period: { start: string; end: string };
+  sharedUnlocked: boolean;
   unlockedCount: number;
-  limits: { dailyRevealLimit: number; dailyExportRows: number; dailyCatalogRows: number; maxRowsPerExport: number };
+  limits: {
+    dailyCatalogRows: number;
+    dailyExportRows: number;
+    dailyReveals: number;
+    maxRowsPerExport: number;
+  };
   today: { reveals: number; catalogRows: number; exportRows: number; exports: number };
   transactions: CreditTransaction[];
 }
@@ -787,34 +776,35 @@ export interface RevealResult {
   wallet: WalletSummary;
 }
 
-export interface AdminWalletRow extends WalletSummary {
+export interface AdminWalletRow {
   userId: string;
   name: string;
   email: string;
   roleId: string;
   roleName: string;
   active: boolean;
-  usedThisCycle: number;
-}
-
-export interface AdminCreditsPool extends WalletSummary {
-  seatsUsed: number;
-  seatsLimit: number | null;
-  seatsExceeded: boolean;
+  usedToday: number;
+  revealsToday: number;
+  dailyLimit: number;
+  remainingToday: number;
 }
 
 export interface AdminCreditsData {
   tenantId?: string;
-  plans: PlanDef[];
+  license: TenantLicense & { activeUsers: number; totalUsers: number; seatsExceeded: boolean };
   costs: CostTable;
-  pool: AdminCreditsPool;
   wallets: AdminWalletRow[];
   transactions: CreditTransaction[];
   safeguards: {
     maxRowsPerExport: number;
-    periodDays: number;
+    dailyCatalogRows: number;
+    dailyExportRows: number;
+    dailyRevealsPerUser: number;
     notes: string[];
   };
+  tenant?: Tenant | null;
+  tenants?: Tenant[];
+  suggestedLicense?: TenantLicense;
 }
 
 /* ----------------------------- CRM ------------------------------- */
@@ -1424,7 +1414,12 @@ export interface ErpIntegrationCounts {
   inventario: number;
 }
 
-export interface Tenant {
+export interface TenantLicense {
+  maxUsers: number;
+  dailyCreditsPerUser: number;
+}
+
+export interface Tenant extends TenantLicense {
   id: string;
   name: string;
   slug: string;
@@ -1482,76 +1477,6 @@ export interface NotificationRecord {
   link: string | null;
   readAt: string | null;
   createdAt: string;
-}
-
-export interface BillingInvoice {
-  id: string;
-  tenantId: string;
-  number: string;
-  planId: string;
-  description: string;
-  amountUsd: number;
-  currency: 'USD';
-  status: 'open' | 'paid' | 'void';
-  issuedAt: string;
-  dueAt: string;
-  paidAt: string | null;
-  paymentId: string | null;
-  createdAt: string;
-}
-
-export interface BillingPayment {
-  id: string;
-  tenantId: string;
-  invoiceId: string;
-  invoiceNumber: string;
-  planId: string;
-  amountUsd: number;
-  method: 'pago_movil' | 'transferencia' | 'zelle' | 'efectivo' | 'otro';
-  reference: string;
-  notes: string;
-  status: 'pending' | 'approved' | 'rejected';
-  reportedBy: string;
-  reportedByName: string;
-  reportedAt: string;
-  reviewedBy: string | null;
-  reviewedByName: string | null;
-  reviewedAt: string | null;
-  reviewNote: string;
-  tenantName?: string;
-}
-
-export interface PaymentInstruction {
-  method: string;
-  label: string;
-  currency: 'USD' | 'VES';
-  configured: boolean;
-  details: string[];
-}
-
-export interface BillingSummary {
-  tenantId: string;
-  subscription: {
-    tenantId: string;
-    planId: string;
-    status: 'active' | 'trialing' | 'past_due' | 'canceled';
-    autoRenew: boolean;
-    startedAt: string;
-    trialEndsAt: string | null;
-    canceledAt: string | null;
-    updatedAt: string;
-    plan: PlanDef;
-    period: { start: string; end: string };
-  };
-  plans: PlanDef[];
-  invoices: BillingInvoice[];
-  payments: BillingPayment[];
-  instructions: PaymentInstruction[];
-  currency: 'USD';
-  stripeEnabled: boolean;
-  methods: Array<{ id: string; label: string }>;
-  tenant?: Tenant | null;
-  tenants?: Tenant[];
 }
 
 export interface WebhookRecord {
@@ -1726,6 +1651,7 @@ export interface ErpIntegrationStatus {
   accounts?: Array<{ codigo: string; nombre: string; cod_entidad: string | null }>;
   tenant?: Tenant | null;
   tenants?: Tenant[];
+  suggestedLicense?: TenantLicense;
   connectors?: ConnectorDef[];
   connections?: Partial<Record<ConnectorId, ErpConnectionPublic>>;
 }

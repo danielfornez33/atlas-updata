@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AlertTriangle, CalendarClock, Coins, ExternalLink, Info, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Coins, ExternalLink, Info, RefreshCw } from 'lucide-react';
 import { useCredits } from '../context/CreditsContext';
 import { useAuth } from '../context/AuthContext';
 import { useClickOutside } from '../lib/hooks';
-import { cn, fmtDate, fmtInt, timeAgo } from '../lib/format';
+import { cn, fmtInt, timeAgo } from '../lib/format';
 import { PREMIUM_SHORT } from '../lib/credits';
 import type { PremiumField } from '../lib/types';
 import { ProgressBar } from './ui';
@@ -12,9 +12,10 @@ import { ProgressBar } from './ui';
 const TX_LABELS: Record<string, string> = {
   reveal: 'Revelación',
   grant: 'Bonificación',
-  plan: 'Plan',
+  plan: 'Plan anterior',
   reset: 'Reinicio de ciclo',
   export: 'Exportación',
+  config: 'Configuración',
 };
 
 export function CreditsMenu() {
@@ -23,12 +24,12 @@ export function CreditsMenu() {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const ref = useClickOutside<HTMLDivElement>(() => setOpen(false));
-  const canBilling = can(['admin.billing.view', 'admin.billing.manage']);
+  const canCredits = can(['admin.credits.view', 'admin.credits.manage']);
 
-  const remaining = wallet?.credits.remaining ?? 0;
-  const total = (wallet?.credits.included ?? 0) + (wallet?.credits.bonus ?? 0);
-  const used = wallet?.credits.used ?? 0;
-  const pctUsed = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+  const remaining = wallet?.credits.remainingToday ?? 0;
+  const limit = wallet?.credits.dailyLimit ?? 0;
+  const used = wallet?.credits.usedToday ?? 0;
+  const pctUsed = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
 
   return (
     <div ref={ref} className="relative">
@@ -37,7 +38,7 @@ export function CreditsMenu() {
         onClick={() => setOpen((prev) => !prev)}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={wallet ? `Plan ${wallet.plan.name} · ${remaining} créditos disponibles en la bolsa de la droguería` : 'Créditos'}
+        title={wallet ? `Créditos diarios: ${remaining} de ${limit} disponibles para tu usuario` : 'Créditos diarios'}
         className={cn(
           'flex h-8 items-center gap-1.5 rounded-md border border-line bg-abyss-800/70 px-2 text-[11.5px] font-semibold text-mist-100 transition-colors hover:border-line-bright hover:bg-abyss-750',
           open && 'border-line-bright bg-abyss-750',
@@ -64,37 +65,35 @@ export function CreditsMenu() {
               <div className="border-b border-line px-4 py-3.5">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <div className="text-[11px] font-semibold text-signal">Plan {wallet.plan.name} · bolsa compartida</div>
-                    <div className="mt-0.5 text-[10px] text-mist-500">La droguería paga la plataforma y los créditos; los vendedores no pagan.</div>
+                    <div className="text-[11px] font-semibold text-signal">Licencia manual · créditos diarios por usuario</div>
+                    <div className="mt-0.5 text-[10px] text-mist-500">
+                      Cada usuario tiene su propio máximo diario; los datos revelados quedan desbloqueados para todo el equipo.
+                    </div>
                     <div className="mt-1.5 flex items-baseline gap-1.5">
                       <span className="nums text-[26px] font-semibold leading-none text-mist-50">{fmtInt(remaining)}</span>
-                      <span className="text-[11.5px] text-mist-500">créditos disponibles</span>
+                      <span className="text-[11.5px] text-mist-500">créditos disponibles hoy</span>
                     </div>
                   </div>
                   <span className="rounded-md border border-line bg-abyss-900 px-2 py-1 text-[10.5px] font-semibold text-mist-400">
-                    ${wallet.plan.priceUsd}/mes
+                    {fmtInt(limit)}/día
                   </span>
                 </div>
                 <div className="mt-3">
                   <ProgressBar value={pctUsed} color={pctUsed >= 90 ? 'var(--chart-red)' : pctUsed >= 70 ? 'var(--chart-gold)' : 'var(--chart-blue)'} />
                   <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-mist-500">
                     <span>
-                      {fmtInt(used)} usados de {fmtInt(total)} ({fmtInt(wallet.credits.included)} plan
-                      {wallet.credits.bonus > 0 ? ` + ${fmtInt(wallet.credits.bonus)} bono` : ''})
+                      {fmtInt(used)} usados de {fmtInt(limit)} créditos diarios de tu licencia
                     </span>
-                    <span className="inline-flex items-center gap-1">
-                      <CalendarClock className="h-3 w-3" /> renueva {fmtDate(wallet.period.end)}
-                    </span>
+                    <span>Se renueva cada día</span>
                   </div>
                 </div>
               </div>
 
               <div className="grid grid-cols-3 gap-2 border-b border-line px-4 py-3 text-center">
                 <div>
-                  <div className="label !text-[10px]">Revelaciones hoy</div>
+                  <div className="label !text-[10px]">Tus revelaciones hoy</div>
                   <div className="nums mt-1 text-[13px] font-semibold text-mist-100">
-                    {wallet.today.reveals}
-                    <span className="text-[10.5px] font-normal text-mist-500"> / {wallet.limits.dailyRevealLimit}</span>
+                    {fmtInt(wallet.credits.revealsToday)}
                   </div>
                 </div>
                 <div>
@@ -129,7 +128,7 @@ export function CreditsMenu() {
                 </div>
                 <p className="mt-2 flex items-start gap-1.5 text-[10.5px] leading-relaxed text-mist-500">
                   <Info className="mt-0.5 h-3 w-3 shrink-0" />
-                  Cada dato se cobra una sola vez para la droguería y queda desbloqueado para todo el equipo. Los campos sin
+                  Cada dato se cobra una sola vez con tus créditos diarios y queda desbloqueado para todo el equipo. Los campos sin
                   información no consumen créditos. Los datos de visitadores médicos cuestan ×{wallet.costMultipliers?.visitadoresMedicos ?? 2}.
                 </p>
               </div>
@@ -167,7 +166,7 @@ export function CreditsMenu() {
                 <button type="button" className="btn btn-xs btn-ghost" onClick={() => void reload()}>
                   <RefreshCw className="h-3 w-3" /> Actualizar
                 </button>
-                {canBilling ? (
+                {canCredits ? (
                   <button
                     type="button"
                     className="btn btn-xs btn-ghost text-signal"
@@ -176,10 +175,10 @@ export function CreditsMenu() {
                       navigate('/admin?tab=credits');
                     }}
                   >
-                    Gestionar créditos <ExternalLink className="h-3 w-3" />
+                    Gestionar licencia y créditos <ExternalLink className="h-3 w-3" />
                   </button>
                 ) : (
-                  <span className="text-[10.5px] text-mist-500">Solicita recargas a un administrador</span>
+                  <span className="text-[10.5px] text-mist-500">Solicita ajustes de licencia a un administrador</span>
                 )}
               </div>
             </>

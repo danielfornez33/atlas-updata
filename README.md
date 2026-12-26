@@ -32,7 +32,7 @@ scoring, riesgo de cartera, alertas y trazabilidad de envíos), todo sobre una i
 | **Alertas & watchlist** | `/alertas` | Empresas vigiladas y constructor de reglas (score, caída de unidades, baja actividad, tier) con evaluación automática. |
 | **Explorador de envíos** | `/envios` | Consulta de un envío por número con trazabilidad completa (origen, destino, productos, lotes, cantidades) y explorador por rango de fechas/estatus, limitado a flujos entre actores comerciales autorizados. |
 | **Datos & cobertura** | `/datos` | Estado del recolector, cobertura analítica, distribuciones, telemetría de caché, gobernanza y advertencias metodológicas. |
-| **Administración** | `/admin` | Administración SaaS multi-tenant: usuarios, roles, matriz de permisos granulares, overrides individuales, cambio de contraseña, registro de actividad, **Créditos y planes** e **Integraciones ERP** (conectores nativos Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One y SAP S/4HANA; credenciales cifradas, clave push, droguería origen, snapshot y estado de sincronización por organización). |
+| **Administración** | `/admin` | Administración SaaS multi-tenant: usuarios, roles, matriz de permisos granulares, overrides individuales, cambio de contraseña, registro de actividad, **Licencias y créditos** e **Integraciones ERP** (conectores nativos Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One y SAP S/4HANA; credenciales cifradas, clave push, droguería origen, snapshot y estado de sincronización por organización). |
 
 Extras transversales:
 
@@ -63,13 +63,14 @@ Extras transversales:
   separados por organización (`tenantContext` + almacenes `{ tenants: { … } }`), con migración automática del formato anterior.
 - **Seguridad de cuentas**: recuperación de contraseña por correo, invitaciones con activación, 2FA TOTP con códigos de recuperación,
   bloqueo temporal tras 5 intentos fallidos, verificación de origen CSRF, cabeceras CSP/HSTS/X-Frame-Options y sesiones revocables.
-- **Facturación SaaS**: suscripción por plan, facturas, reporte de pagos (Pago Móvil, transferencia, Zelle, efectivo), aprobación o
-  rechazo por el superadministrador, recarga automática de ciclo/plan y renovación automática configurable.
-- **Notificaciones y webhooks**: campana de notificaciones por usuario, eventos de facturación/ERP/API claves y webhooks salientes
+- **Licencias manuales**: el superadministrador define al crear cada organización la cantidad de usuarios permitidos y el máximo
+  de créditos diarios por usuario, con valores sugeridos por la plataforma. El pricing y las licencias se gestionan manualmente:
+  no hay mensualidad automática, facturación ni pasarelas de pago.
+- **Notificaciones y webhooks**: campana de notificaciones por usuario, eventos ERP y de claves API, y webhooks salientes
   firmados con HMAC-SHA256 (`X-Updata-Signature`), con reintentos y bitácora de entregas.
 - **Documentación API**: OpenAPI 3.0 en `/api/openapi.json` y visor básico en `/api/docs`.
 - **Persistencia PostgreSQL y caché compartida Redis**: todo el estado de la plataforma (usuarios/sesiones, organizaciones,
-  créditos, CRM, campo, ERP, API keys, facturación, notificaciones, webhooks, correo, push, IA) se guarda como documentos JSONB
+  licencias, créditos diarios, CRM, campo, ERP, API keys, notificaciones, webhooks, correo, push, IA) se guarda como documentos JSONB
   en PostgreSQL (`updata_documents`), con escritura debounce y respaldo automático en archivos JSON locales. Las consultas a la
   fuente se cachean en memoria (L1) y en Redis (L2 persistente) con TTLs configurables (`CACHE_TTL_MULTIPLIER`, por defecto 2).
   Si PostgreSQL o Redis no están disponibles, la app sigue funcionando con archivos JSON y caché en memoria.
@@ -93,7 +94,6 @@ atlas-updata/
 │  ├─ src/tenantContext.ts  Contexto asíncrono de organización para aislar todos los módulos
 │  ├─ src/mailer.ts         Correo transaccional SMTP o bandeja local (mail_outbox.json)
 │  ├─ src/notifications.ts  Centro de notificaciones por usuario y organización
-│  ├─ src/billing.ts        Facturación SaaS: suscripción, facturas y pagos manuales
 │  ├─ src/webhooks.ts       Webhooks salientes con firma HMAC y registro de entregas
 │  ├─ src/openapi.ts        Especificación OpenAPI 3.0 de la API
 │  ├─ src/scheduler.ts      Sincronización automática programada de conectores ERP
@@ -104,11 +104,11 @@ atlas-updata/
 │  ├─ src/localize.ts       Capa de vocabulario neutro (claves y textos)
 │  ├─ src/workspace.ts      Persistencia local: listas, watchlist y reglas
 │  ├─ src/auth.ts           Usuarios, roles, permisos, sesiones y auditoría
-│  ├─ src/commerce.ts       Planes, créditos, revelaciones, cuotas y salvaguardas
+│  ├─ src/commerce.ts       Licencias manuales, créditos diarios por usuario, revelaciones y salvaguardas
 │  ├─ src/crm.ts            Pipeline, oportunidades, agenda y actividades
 │  ├─ src/field.ts          Rutero, visitas con geocerca, prospectos, cobranza, crédito e inventario
 │  ├─ src/erp.ts            Integración ERP multi-tenant: snapshot normalizado, conectores, ingesta, claves y agregaciones gerenciales
-│  ├─ src/tenants.ts        Organizaciones (tenants) y aislamiento de datos por droguería
+│  ├─ src/tenants.ts        Organizaciones: licencia de usuarios, créditos diarios por usuario y aislamiento
 │  ├─ src/secrets.ts        Cifrado AES-256-GCM de credenciales de conectores en reposo
 │  ├─ src/connectors/       Adaptadores ERP nativos: Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One y SAP S/4HANA
 │  ├─ src/rates.ts          Tasas oficiales BCV (Dólar y Euro) con caché y respaldo local
@@ -159,7 +159,7 @@ controla con **31 permisos granulares** agrupados por módulo y función.
 | Rol | Permisos por defecto | Alcance |
 |---|---:|---|
 | **Superadministrador** | 31 / 31 | Control total. Rol fijo: siempre conserva todos los permisos. Gestiona usuarios, roles, créditos, integraciones ERP y auditoría. |
-| **Gerente** | 24 / 31 | Todos los módulos de negocio, exportaciones, CRM, alertas, **Ruta de campo** (incluida supervisión), **tablero gerencial** e **inteligencia de farmacias**, y **consulta** de créditos del equipo. Sin gestión de usuarios, planes ni integraciones. |
+| **Gerente** | 24 / 31 | Todos los módulos de negocio, exportaciones, CRM, alertas, **Ruta de campo** (incluida supervisión), **tablero gerencial** e **inteligencia de farmacias**, y **consulta** de licencia, consumo diario de créditos del equipo. Sin gestión de usuarios, licencias ni integraciones. |
 | **Supervisor de ventas** | 22 / 31 | Terminal, screener, red, directorio, oportunidades, riesgo, comparador, CRM de todo el equipo (`crm.view_all`), alertas, envíos y **Ruta de campo** (operar y supervisar rutas, cobertura, crédito e inventario). |
 | **Vendedor** | 12 / 31 | Terminal, directorio, datos de contacto (con créditos), fichas 360, oportunidades, comparador, su propio CRM, alertas y **Ruta de campo** (operación offline de su cartera). |
 
@@ -176,7 +176,7 @@ heredar del rol, permitir o denegar. El permiso efectivo se calcula en el servid
 | Inteligencia comercial | `opportunities.view`, `risk.view`, `compare.view` |
 | Operación | `crm.view`, `crm.view_all`, `crm.manage`, `crm.export`, `alerts.view`, `alerts.manage`, `field.view`, `field.manage`, `field.supervise`, `shipments.view`, `shipments.export` |
 | Sistema | `data.view` |
-| Administración | `admin.users.view`, `admin.users.manage`, `admin.roles.manage`, `admin.audit.view`, `admin.billing.view`, `admin.billing.manage`, `admin.integrations.view`, `admin.integrations.manage` |
+| Administración | `admin.users.view`, `admin.users.manage`, `admin.roles.manage`, `admin.audit.view`, `admin.credits.view`, `admin.credits.manage`, `admin.integrations.view`, `admin.integrations.manage` |
 
 ### Controles de seguridad y comportamiento
 
@@ -208,12 +208,12 @@ Se crean automáticamente al primer arranque (si `server/data/auth.json` no exis
 | Vendedor | Diego Pérez | `vendedor@atlas.local` | `AtlasDemo#2026` |
 
 En la pantalla de inicio de sesión puedes pulsar una cuenta demo para cargar sus credenciales. Todas las cuentas demo
-pertenecen a la organización inicial **Droguería Vitalclinic** (`tnt_default`) y comparten el plan **Droguería Comercial**
-($49/mes, 250 créditos compartidos y hasta 8 vendedores); los vendedores no pagan ni tienen plan individual. Para restablecer
-el estado inicial de usuarios, roles, créditos, CRM, campo, organizaciones, integración ERP y auditoría: detén el servidor,
+pertenecen a la organización inicial **Droguería Vitalclinic** (`tnt_default`), con una licencia manual de 10 usuarios,
+80 créditos diarios por usuario y datos desbloqueados compartidos para todo el equipo. Para restablecer el estado inicial de
+usuarios, roles, licencias, créditos, CRM, campo, organizaciones, integración ERP y auditoría: detén el servidor,
 elimina `server/data/auth.json`, `server/data/commerce.json`, `server/data/crm.json`, `server/data/field.json`,
 `server/data/erp.json`, `server/data/tenants.json`, `server/data/api_keys.json`, `server/data/ai_usage.json`,
-`server/data/ai_chats.json`, `server/data/billing.json`, `server/data/notifications.json`, `server/data/webhooks.json`,
+`server/data/ai_chats.json`, `server/data/notifications.json`, `server/data/webhooks.json`,
 `server/data/mail_outbox.json` y `server/data/.integration-secret` (junto con la carpeta `server/data/uploads/`), y vuelve a
 iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
 su usuario, las listas compartidas, sus rutas y sus visitas. El snapshot ERP de demostración se regenera automáticamente al
@@ -222,16 +222,18 @@ primer acceso.
 ### Multi-tenant por droguería
 
 - **Organizaciones**: cada droguería es un tenant (`server/data/tenants.json`). Los usuarios llevan `tenantId` y solo ven
-  usuarios, bolsa de créditos, cupo de vendedores y configuración ERP de su organización. El superadministrador puede crear
-  organizaciones (`POST /api/admin/tenants`) y elegir otra organización en **Administración → Integraciones ERP** para
+  usuarios, licencia (cantidad de usuarios y créditos diarios por usuario), créditos consumidos y configuración ERP de su
+  organización. El superadministrador crea organizaciones (`POST /api/admin/tenants` con `maxUsers` y
+  `dailyCreditsPerUser`) desde **Administración → Integraciones ERP** o ajusta la licencia en **Licencias y créditos**, y puede elegir otra organización en **Administración → Integraciones ERP** para
   configurarla (las rutas administrativas aceptan `tenantId` por query/body solo para superadmin; cualquier otro rol que
   intente apuntar a otra organización recibe `403`).
 - **Aislamiento ERP**: cada tenant tiene su propio bloque en `server/data/erp.json`: `settings` (droguería origen,
   snapshot, metadatos y hash de clave de integración), `snapshot` normalizado y `connections` por conector. Las credenciales
   de cada conector se cifran con AES-256-GCM usando `INTEGRATION_SECRET` (variable de entorno) o una clave local de 32 bytes
   en `server/data/.integration-secret`; nunca se devuelven al navegador ni se guardan en claro.
-- **Aislamiento de créditos**: `server/data/commerce.json` mantiene una bolsa (`pools[tenantId]`) por organización; las
-  transacciones también llevan `tenantId`. Los movimientos de una droguería no alteran la bolsa de otra.
+- **Aislamiento de créditos**: `server/data/commerce.json` mantiene por organización el registro de datos desbloqueados,
+  contadores diarios, consumo diario por usuario (`dailyByUser`) y salvaguardas; las transacciones llevan `tenantId`. Los
+  movimientos de una droguería no alteran los créditos ni los datos de otra.
 - **Claves push por tenant**: `POST /api/integrations/erp/snapshot` busca la clave `upd_erp_…` entre todas las
   organizaciones, resuelve su tenant y guarda el snapshot solo allí. La clave se guarda como hash SHA-256 y se muestra una
   única vez.
@@ -518,7 +520,7 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
   `meta-llama/llama-3.1-8b-instruct`). No se utilizan modelos de última generación ni planes premium.
 - **Modos (`AI_MODE`)**: `auto` (usa OpenRouter si hay clave y cae al respaldo local si falla), `local` (siempre
   reglas locales, costo $0) y `openrouter` (exige la clave). Sin `OPENROUTER_API_KEY`, la app funciona en modo local.
-- **Contexto permitido**: plan y créditos de la organización, tasas BCV y, si el usuario tiene `crm.view_all`, el resumen
+- **Contexto permitido**: licencia y créditos diarios de la organización/usuario, tasas BCV y, si el usuario tiene `crm.view_all`, el resumen
   del tablero gerencial (últimos 30 días: KPIs, top clientes/productos/vendedores, stock bajo, vencimientos y alertas).
   Sin ese permiso, el asistente no recibe ni revela ventas, cartera, clientes ni inventario. Nunca se envían credenciales,
   claves API ni contactos no desbloqueados.
@@ -537,14 +539,14 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
   más el rate limit de 20 consultas/10 min por usuario. El costo estimado se calcula con `AI_INPUT_COST_PER_M` y
   `AI_OUTPUT_COST_PER_M` (o con el `usage.cost` que devuelva OpenRouter) y se acumula por usuario/tenant en
   `server/data/ai_usage.json` (sin guardar el texto de las conversaciones).
-- **Respaldo local**: responde con reglas en español sobre créditos, plan, tasas BCV, ventas, cartera vencida, farmacias
+- **Respaldo local**: responde con reglas en español sobre licencia, créditos diarios, tasas BCV, ventas, cartera vencida, farmacias
   en riesgo, inventario y vendedores; indica cuando los datos son de demostración. Si OpenRouter falla en modo `auto`,
   devuelve la respuesta local con una nota del incidente (sin costo).
 - **Formato de respuestas**: el widget renderiza Markdown básico de forma segura (negritas `**texto**`, cursivas, código en línea, listas y encabezados) sin mostrar los asteriscos ni usar HTML externo.
 - **Endpoints web**: `GET /api/ai/status` (proveedor, modelo, límites y consumo del día) y `POST /api/ai/chat`
   (`{ question, history }`). El historial solo acepta mensajes `user`/`assistant` y se recorta en el servidor.
 
-## Seguridad, facturación, webhooks y operación
+## Seguridad, licencias, webhooks y operación
 
 ### Cuentas y seguridad
 
@@ -564,33 +566,34 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 - **Correo**: configura `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM` y `APP_PUBLIC_URL`. Sin SMTP los
   correos quedan en la bandeja local (`server/data/mail_outbox.json`) sin bloquear el flujo.
 
-### Facturación y cobros manuales
+### Licencias manuales y créditos diarios
 
-- `GET /api/billing/summary`: plan vigente, período, facturas, pagos, métodos e instrucciones de cobro configurables por
-  variables (`BILLING_PAGO_MOVIL`, `BILLING_TRANSFERENCIA`, `BILLING_ZELLE`, separadas por `|`).
-- `POST /api/billing/change-plan`: genera factura de cambio o renovación (evita duplicar una factura abierta del mismo plan).
-- `POST /api/billing/invoices/:id/payments`: reporta el pago con método, referencia y notas; queda pendiente de revisión y
-  notifica a los superadministradores.
-- **Stripe Checkout opcional**: con `STRIPE_SECRET_KEY` y `STRIPE_WEBHOOK_SECRET` aparece «Pagar con tarjeta (Stripe)» en
-  Administración → Facturación; `POST /api/billing/invoices/:id/checkout-session` crea la sesión y
-  `POST /api/webhooks/stripe` verifica la firma HMAC, marca la factura pagada y activa el plan automáticamente.
-- `GET /api/admin/billing/payments` y `POST /api/admin/billing/payments/:id/approve|reject`: solo superadministrador.
-  Al aprobar se marca la factura pagada, se activa el plan contratado, se reinicia el ciclo/consumo de la bolsa compartida y
-  se emiten notificaciones y webhooks.
-- `PATCH /api/billing/subscription`: activa o cancela la renovación automática; `POST /api/billing/invoices/:id/void` anula
-  una factura abierta. La UI está en **Administración → Facturación**.
+- **Sin pasarelas ni mensualidad**: se eliminaron Stripe, el módulo de facturación, las suscripciones, las facturas y los
+  cobros automáticos. El pricing se gestiona manualmente mediante licencias por organización.
+- **Alta de organización**: `POST /api/admin/tenants` (solo superadministrador) acepta `name`, `slug`, `maxUsers` (entero
+  1–500) y `dailyCreditsPerUser` (entero 1–10.000). La UI de **Administración → Integraciones ERP** muestra los campos y el
+  indicativo **Sugerido por Updata: 5 usuarios y 50 créditos diarios por usuario**, con botón «Usar sugerido».
+- **Ajuste de licencia**: `PATCH /api/admin/tenants/:id/license` actualiza `maxUsers` y/o `dailyCreditsPerUser` (solo
+  superadministrador). No permite fijar menos usuarios que los activos actuales.
+- **Cupo de usuarios**: las cuentas activas por organización no pueden superar `maxUsers`; la validación se aplica al crear,
+  invitar, reactivar o aceptar invitaciones. Los cambios quedan auditados.
+- **Créditos diarios por usuario**: cada usuario dispone de su propio máximo diario (`dailyCreditsPerUser`); cada revelación
+  descuenta créditos de su consumo del día y los datos desbloqueados quedan compartidos para toda la organización. El consumo
+  se renueva automáticamente cada día. `GET /api/admin/credits` muestra licencia, usuarios activos, consumo por usuario,
+  tarifas y salvaguardas; `PATCH /api/admin/credits/company` reinicia el consumo diario y
+  `PATCH /api/admin/credits/costs` ajusta las tarifas por dato.
 
 ### Notificaciones y webhooks
 
 - **Notificaciones** (`/api/notifications`, `read-all`, `/:id/read`): campana en la barra superior con contador, lectura y
-  enlaces directos. Se generan por facturas, pagos aprobados/rechazados y fallos de sincronización ERP.
+  enlaces directos. Se generan por fallos de sincronización ERP y avisos operativos.
 - **Notificaciones Push Web (VAPID)**: la campana permite activar avisos push en el dispositivo; se generan claves VAPID
   automáticamente en `server/data/vapid.json` o se configuran con `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`/`VAPID_SUBJECT`.
   Endpoints: `GET /api/push/public-key`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`. El service worker
   `updata-shell-v8` maneja `push` y `notificationclick`.
 - **Webhooks** (`GET/POST /api/admin/webhooks`, `PATCH/DELETE /api/admin/webhooks/:id`, `/:id/test`, `/:id/rotate-secret`):
-  suscripción por eventos (`invoice.created`, `payment.reported`, `payment.approved`, `payment.rejected`, `erp.sync.ok`,
-  `erp.sync.error`, `user.invited`, `api_key.created`, `api_key.revoked`), secreto cifrado con AES-GCM y mostrado una vez,
+  suscripción por eventos (`erp.sync.ok`, `erp.sync.error`, `user.invited`, `api_key.created`, `api_key.revoked`),
+  secreto cifrado con AES-GCM y mostrado una vez,
   firma HMAC-SHA256 en `X-Updata-Signature`, reintentos (3) y registro de entregas visible en **Administración → API para apps**.
 - **OpenAPI**: `GET /api/openapi.json` y visor navegable en `GET /api/docs`.
 
@@ -616,7 +619,7 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
 - **Arranque local con Docker**: levanta PostgreSQL/Redis con `docker run` o `docker compose up -d postgres redis` y copia
   `DATABASE_URL`/`REDIS_URL` a `server/.env`. Para el stack completo: `docker compose up -d --build`.
 - **Variables de producción**: `APP_PUBLIC_URL`, `COOKIE_SECURE=true`, `TRUST_PROXY=true`, `ALLOWED_ORIGINS`, `DATABASE_URL`,
-  `REDIS_URL`, SMTP y datos de pago. Revisa `.env.example` y `server/.env.example`.
+  `REDIS_URL` y SMTP. Revisa `.env.example` y `server/.env.example`.
 
 ---
 
@@ -649,16 +652,16 @@ muestran completas una única vez y se guardan solo como hash SHA-256 en `server
 - **Scopes**: `catalog:read`, `contacts:reveal`, `credits:read`, `erp:read`, `erp:write`, `rates:read`.
 - **Datos de contacto protegidos**: `/catalog/entities` y las fichas devuelven los campos de contacto solo si la
   organización ya los desbloqueó; el resto queda en `null` con `locked_fields`. Para revelarlos se usa `POST /credits/reveal`,
-  que consume créditos de la bolsa compartida de la organización y queda auditado (`api_key.reveal`).
+  que consume los créditos diarios de la clave dentro de la licencia de la organización y queda auditado (`api_key.reveal`).
 
 | Método | Ruta | Scope | Descripción |
 |---|---|---|---|
 | `GET` | `/api/v1/me` | — | Clave (sin secreto), organización y versión de API. |
 | `GET` | `/api/v1/catalog/facets` | `catalog:read` | Facetas de tipos/estados (`segmento=comercial` opcional). |
-| `GET` | `/api/v1/catalog/entities` | `catalog:read` | Búsqueda paginada (`q`, `tipo`, `estado`, `segmento`, `page`, `pageSize`, `sort`); consume cuota diaria de catálogo del plan. |
+| `GET` | `/api/v1/catalog/entities` | `catalog:read` | Búsqueda paginada (`q`, `tipo`, `estado`, `segmento`, `page`, `pageSize`, `sort`); consume la cuota diaria de catálogo de la plataforma. |
 | `GET` | `/api/v1/catalog/entities/:cod` | `catalog:read` | Ficha de entidad con contactos protegidos. |
 | `GET` | `/api/v1/catalog/entities/:cod/intel` | `catalog:read` | Inteligencia de mercado (`meses=1..36`). |
-| `GET` | `/api/v1/credits` | `credits:read` | Plan, bolsa compartida, límites y movimientos. |
+| `GET` | `/api/v1/credits` | `credits:read` | Licencia, créditos diarios por usuario, consumo y movimientos. |
 | `POST` | `/api/v1/credits/reveal` | `contacts:reveal` | Revela un contacto (`{ cod_entidad, field }`), cobrando créditos. |
 | `GET` | `/api/v1/rates/bcv` | `rates:read` | Tasas oficiales BCV (Dólar y Euro). |
 | `GET` | `/api/v1/erp/status` | `erp:read` | Estado del snapshot ERP de la organización y conexiones (sin secretos). |
@@ -679,56 +682,56 @@ curl -H "Authorization: Bearer upd_live_…" \
 
 ---
 
-## Créditos y datos premium (modelo tipo Apollo)
+## Licencias manuales, créditos diarios y datos premium
 
-Los datos de contacto de alto valor se monetizan con un **modelo de droguería con un único pagador**: la droguería paga
-un plan mensual con una **bolsa de créditos compartida** para todo su equipo y los **vendedores usan la plataforma sin
-costo** (sin plan, sin saldo y sin cobro individual).
+El pricing y las licencias se gestionan **manualmente por el superadministrador**, sin mensualidad automática ni pasarelas de
+pago. Cada organización recibe una licencia con dos parámetros:
 
-| Plan de droguería | Precio | Créditos/mes compartidos | Vendedores incluidos | Revelaciones/día | Exportación/día | Catálogo/día |
-|---|---:|---:|---:|---:|---:|---:|
-| **Droguería Inicio** | $19 | 60 | hasta 3 | 30 | 150 filas | 2.500 filas |
-| **Droguería Comercial** | $49 | 250 | hasta 8 | 80 | 600 filas | 5.000 filas |
-| **Droguería Corporativo** | $129 | 1.000 | ilimitados | 250 | 3.000 filas | 20.000 filas |
+- **Cantidad de usuarios (`maxUsers`)**: máximo de cuentas activas permitidas (1–500). Se valida al crear, invitar, reactivar
+  o aceptar invitaciones; no se puede reducir por debajo de los usuarios activos actuales.
+- **Máximo de créditos diarios por usuario (`dailyCreditsPerUser`)**: presupuesto diario individual (1–10.000) para revelar
+  datos premium. Se renueva cada día de forma automática. Los campos desbloqueados quedan disponibles para toda la
+  organización (cobro único por entidad).
 
-- **Un solo pagador**: la suscripción, los créditos y las recargas los paga la droguería. Los usuarios con rol Vendedor
-  consumen de la bolsa común y no tienen plan ni cobro propio. El límite de vendedores activos del plan se valida al crear
-  o activar usuarios con rol Vendedor.
-- **Bolsa compartida**: todos los usuarios de la droguería comparten plan, créditos, contadores diarios y datos ya
-  desbloqueados. Si un vendedor revela un contacto, queda disponible para todo el equipo; el cobro es único por entidad.
+Al crear una organización, la interfaz muestra el indicativo de la plataforma **Sugerido por Updata: 5 usuarios y 50 créditos
+diarios por usuario** (botón «Usar sugerido»). El valor por defecto histórico de la organización demo es 10 usuarios y 80
+créditos diarios por usuario.
+
 - **Campos premium**: teléfono (`2` créditos), correo (`3`), dirección (`1`), persona de contacto (`2`) y pack de ficha
   completa (`6`, nunca más que la suma de los campos bloqueados). Las tarifas son configurables por un administrador con
-  `admin.billing.manage`.
+  `admin.credits.manage`.
 - **Tarifa ×2 para visitadores médicos**: los datos de contacto (`email`, `telefonos`, `direccion`, `contacto` y `pack`) de
   entidades de tipo `Visitadores Medicos` cuestan el doble de la tarifa base (por defecto: correo 6, teléfono 4, dirección 2,
   contacto 4 y ficha completa 12). El backend aplica el multiplicador en `POST /api/credits/reveal` y la interfaz muestra el
   costo efectivo en Directorio, Ficha 360, CRM, Ruta de campo y el módulo de Visitadores médicos.
-- **Ciclo de 30 días**: la bolsa renueva sus créditos mensualmente; las recargas y bonificaciones se suman al saldo del ciclo.
-  El saldo compartido y el costo por dato se muestran en el menú de créditos de la barra superior.
-- **Administración**: `Administración → Créditos y planes` muestra MRR de la droguería, plan vigente, cupo de vendedores,
-  consumo de la bolsa, consumo por usuario en el ciclo, recarga de créditos, cambio de plan, reinicio de ciclo, tarifas por
-  dato y movimientos recientes.
+- **Límites diarios**: cada usuario no puede superar su máximo diario de créditos; la plataforma mantiene además salvaguardas
+  diarias de catálogo (20.000 filas), exportación (3.000 filas) y tope de 500 revelaciones por usuario/día.
+- **Administración**: `Administración → Licencias y créditos` permite al superadministrador crear/ajustar `maxUsers` y
+  `dailyCreditsPerUser` de cualquier organización, y a los administradores con `admin.credits.manage` reiniciar el consumo
+  diario y ajustar tarifas por dato. Muestra consumo de hoy por usuario, restante, revelaciones, salvaguardas y movimientos.
+  El superadministrador también define la licencia al crear una organización en **Administración → Integraciones ERP**.
 - **API**: `GET /api/credits/me`, `POST /api/credits/reveal`, `GET /api/admin/credits`,
-  `PATCH /api/admin/credits/company`, `PATCH /api/admin/credits/costs`. Se mantiene `PATCH /api/admin/credits/users/:id`
-  por compatibilidad, operando siempre sobre la bolsa única de la droguería.
+  `PATCH /api/admin/credits/company`, `PATCH /api/admin/credits/costs`, `GET/POST /api/admin/tenants` y
+  `PATCH /api/admin/tenants/:id/license`. El alta de organización y el ajuste de licencia son exclusivos del superadministrador.
 
 ## Salvaguardas anti-scraping y control de exportaciones
 
 Controles implementados en el BFF (además de la autenticación obligatoria y los permisos por rol):
 
 - **PII con costo y límite**: los campos premium nunca salen en las respuestas si no están desbloqueados; cada revelación
-  cuesta créditos y está limitada por minuto (8), por día según el plan de la droguería (30/80/250) y por los créditos de la bolsa compartida.
-- **Cuota diaria de catálogo**: cada búsqueda descuenta filas de la cuota diaria del plan de la droguería (2.500 / 5.000 / 20.000) y el
+  cuesta créditos del máximo diario del usuario y está limitada por minuto (8), por día (tope de 500 revelaciones) y por su
+  presupuesto diario de licencia.
+- **Cuota diaria de catálogo**: cada búsqueda descuenta filas de la cuota diaria de la plataforma (20.000) y el
   tamaño de página máximo es 100. Un scraping masivo del catálogo agota la cuota y devuelve `429`.
 - **Rate limiting por usuario**: 300 peticiones/minuto generales, 45 búsquedas de catálogo/minuto, 90 consultas de
   entidades/minuto, 60 consultas de envíos/minuto, 30 sincronizaciones de campo/minuto, 30 sincronizaciones ERP/minuto, 40 consultas de
   inteligencia de droguería/minuto, 8 revelaciones/minuto, 20 exportaciones/hora y 20 intentos de login cada 10 minutos por IP. Los excesos devuelven `429` con `Retry-After` y se registran en auditoría.
 - **Exportaciones controladas**: ningún endpoint devuelve el catálogo completo. Las descargas CSV se generan en el cliente
   solo para la página visible (máx. 200 filas por solicitud), previa autorización del BFF (`POST /api/security/export`),
-  con cuota diaria por plan, permiso específico por módulo (`*.export`) y un `trace_id` por exportación que se añade como
+  con cuota diaria de la plataforma, permiso específico por módulo (`*.export`) y un `trace_id` por exportación que se añade como
   columna `_export_trace` y queda registrado en la auditoría de créditos.
 - **Auditoría**: se registran accesos, intentos fallidos, límites excedidos, revelaciones, exportaciones, cambios de
-  usuarios/roles/planes y eventos de CRM relevantes.
+  usuarios/roles/licencias y eventos de CRM relevantes.
 - **Límites realistas**: estas medidas disuaden y encarecen el scraping automatizado y la exportación masiva, pero ninguna
   API puede impedir por completo que un usuario autorizado copie manualmente datos o tome capturas. Para datos regulados,
   complementa con acuerdos de uso, rotación de credenciales y revisión periódica de la auditoría.
@@ -798,7 +801,7 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `GET` | `/api/market/*` | Proxy de lectura con caché hacia consultas analíticas (rutas permitidas). |
 | `GET/POST/PATCH/DELETE` | `/api/lists`, `/api/watchlist`, `/api/rules` | Persistencia del workspace (listas, pipeline, watchlist, reglas). |
 | `GET` | `/api/alerts/evaluate` | Evalúa reglas activas sobre la watchlist y devuelve métricas + alertas (requiere `alerts.view`). |
-| `GET` | `/api/credits/me` | Billetera de créditos, plan, tarifas, límites y movimientos del usuario. |
+| `GET` | `/api/credits/me` | Licencia, créditos diarios del usuario, consumo de hoy, tarifas, límites y movimientos. |
 | `POST` | `/api/credits/reveal` | Revela un campo premium (`email`, `telefonos`, `direccion`, `contacto` o `pack`) cobrando créditos. |
 | `POST` | `/api/security/export` | Autoriza una exportación CSV, valida cuota diaria y devuelve el `traceId`. |
 | `GET` | `/api/crm/data` | Oportunidades, actividades, etapas y responsables visibles para el usuario. |
@@ -813,8 +816,9 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `POST` | `/api/admin/integrations/erp/key`, `/demo`, `/pull` | Generar/rotar clave del tenant, restaurar snapshot demo y sincronizar desde un ERP configurado. |
 | `PUT/DELETE` | `/api/admin/integrations/erp/connections/:connector` | Guardar/eliminar configuración y credenciales cifradas de Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One o SAP S/4HANA para el tenant activo. |
 | `POST` | `/api/admin/integrations/erp/connections/:connector/test`, `/sync` | Probar la conexión guardada o sincronizar el ERP del tenant activo e ingestar su snapshot normalizado. |
-| `GET/POST` | `/api/admin/tenants` | Listar organizaciones (superadmin ve todas) y crear una nueva organización (solo superadmin). |
-| `GET/PATCH` | `/api/admin/credits`, `/api/admin/credits/company`, `/api/admin/credits/costs` | Administración del plan único de la droguería, bolsa compartida de créditos, recargas, ciclo y tarifas (`admin.billing.view/manage`). |
+| `GET/POST` | `/api/admin/tenants` | Listar organizaciones (superadmin ve todas) y crear una nueva organización con `maxUsers` y `dailyCreditsPerUser` (solo superadmin). |
+| `PATCH` | `/api/admin/tenants/:id/license` | Ajustar `maxUsers` y `dailyCreditsPerUser` de una organización (solo superadmin). |
+| `GET/PATCH` | `/api/admin/credits`, `/api/admin/credits/company`, `/api/admin/credits/costs` | Licencia, consumo diario por usuario, reinicio de consumo y tarifas de datos (`admin.credits.view/manage`). |
 | `GET` | `/api/rates/bcv` | Tasas oficiales BCV de Dólar (USD) y Euro (EUR) en bolívares, con caché de 15 minutos y respaldo en disco (`server/data/rates.json`). |
 | `GET` | `/api/ai/status` | Estado del asistente: proveedor activo, modelo económico, límites, consumo diario y costo estimado. |
 | `POST` | `/api/ai/chat` | Pregunta en lenguaje natural al asistente (OpenRouter económico o respaldo local sin costo). |
@@ -829,8 +833,6 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `POST` | `/api/auth/password` | Cambio de contraseña del usuario autenticado. |
 | `POST` | `/api/auth/2fa/setup`, `/2fa/enable`, `/2fa/disable` | Configurar, activar o desactivar verificación en dos pasos TOTP. |
 | `GET` | `/api/notifications` y `POST /api/notifications/read-all`, `/:id/read` | Centro de notificaciones del usuario. |
-| `GET` | `/api/billing/summary`, `/billing/change-plan`, `/billing/invoices/:id/payments`, `/billing/subscription` | Suscripción, facturas y reporte de pagos de la organización (`admin.billing.view/manage`). |
-| `GET/POST` | `/api/admin/billing/payments` y `/:id/approve`, `/:id/reject` | Revisión de pagos por el superadministrador. |
 | `GET/POST/PATCH/DELETE` | `/api/admin/webhooks`, `/:id/test`, `/:id/rotate-secret` | Webhooks salientes firmados y bitácora de entregas (`admin.integrations.view/manage`). |
 | `GET` | `/api/openapi.json`, `/api/docs` | Especificación OpenAPI 3.0 y documentación navegable. |
 | `GET/DELETE` | `/api/ai/history`, `/api/admin/ai/usage` | Historial IA del usuario y reporte de consumo/costo por organización. |

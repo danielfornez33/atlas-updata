@@ -445,7 +445,7 @@ export default function CampoPage() {
               canManage={canManage}
               canSupervise={canSupervise}
               revealing={revealing}
-              creditsRemaining={wallet?.credits.remaining ?? null}
+              creditsRemaining={wallet?.credits.remainingToday ?? null}
               costs={wallet?.costs}
               costMultipliers={wallet?.costMultipliers}
               onVisit={(client) => setVisitTarget({ type: 'client', client })}

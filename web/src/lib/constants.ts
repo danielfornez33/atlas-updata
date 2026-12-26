@@ -189,7 +189,7 @@ export const NAV_GROUPS: NavGroup[] = [
         icon: UserCog,
         description: 'Usuarios, roles, créditos, integraciones ERP y registro de actividad',
         keywords: 'admin usuarios roles permisos seguridad auditoria actividad creditos integraciones erp',
-        permission: ['admin.users.view', 'admin.users.manage', 'admin.roles.manage', 'admin.audit.view', 'admin.billing.view', 'admin.billing.manage', 'admin.integrations.view', 'admin.integrations.manage'],
+        permission: ['admin.users.view', 'admin.users.manage', 'admin.roles.manage', 'admin.audit.view', 'admin.credits.view', 'admin.credits.manage', 'admin.integrations.view', 'admin.integrations.manage'],
       },
     ],
   },

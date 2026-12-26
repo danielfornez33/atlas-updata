@@ -13,17 +13,19 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
+import { useAuth } from '../context/AuthContext';
 import { useCredits } from '../context/CreditsContext';
-import { cn, errorMessage, fmtDate, fmtInt, fmtUsd, timeAgo } from '../lib/format';
+import { cn, errorMessage, fmtInt, timeAgo } from '../lib/format';
 import type { AdminCreditsData, CostTable } from '../lib/types';
 import { Badge, ErrorBlock, LoadingBlock, Panel, ProgressBar, StatCard } from './ui';
 
 const TX_TYPES: Record<string, { label: string; className: string }> = {
   reveal: { label: 'Revelación', className: 'border-sky-400/40 bg-sky-400/10 text-sky-300' },
-  grant: { label: 'Recarga', className: 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300' },
-  plan: { label: 'Plan', className: 'border-violet-400/40 bg-violet-400/10 text-violet-300' },
-  reset: { label: 'Reinicio', className: 'border-amber-400/40 bg-amber-400/10 text-amber-300' },
+  grant: { label: 'Recarga anterior', className: 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300' },
+  plan: { label: 'Plan anterior', className: 'border-violet-400/40 bg-violet-400/10 text-violet-300' },
+  reset: { label: 'Reinicio diario', className: 'border-amber-400/40 bg-amber-400/10 text-amber-300' },
   export: { label: 'Exportación', className: 'border-line-strong bg-abyss-700 text-mist-300' },
+  config: { label: 'Configuración', className: 'border-violet-400/40 bg-violet-400/10 text-violet-300' },
 };
 
 export function AdminCredits({
@@ -33,35 +35,53 @@ export function AdminCredits({
   canManage: boolean;
   toast: (message: string, kind?: 'success' | 'error' | 'info' | 'warning') => void;
 }) {
-  const state = useAsync<AdminCreditsData>(() => api.get<AdminCreditsData>('/admin/credits'), []);
+  const { user } = useAuth();
+  const isSuperadmin = user?.roleId === 'superadmin';
+  const [selectedTenantId, setSelectedTenantId] = useState('');
+  const state = useAsync<AdminCreditsData>(
+    () => api.get<AdminCreditsData>('/admin/credits', selectedTenantId ? { tenantId: selectedTenantId } : undefined),
+    [selectedTenantId],
+  );
   const { reload: reloadOwnWallet } = useCredits();
   const data = state.data;
 
   const [costDraft, setCostDraft] = useState<CostTable>({ email: 3, telefonos: 2, direccion: 1, contacto: 2, pack: 6 });
   const [savingCosts, setSavingCosts] = useState(false);
-  const [bonusDraft, setBonusDraft] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [licenseUsersDraft, setLicenseUsersDraft] = useState('');
+  const [licenseCreditsDraft, setLicenseCreditsDraft] = useState('');
+  const [savingLicense, setSavingLicense] = useState(false);
 
   useEffect(() => {
     if (data) setCostDraft(data.costs);
   }, [data?.costs.email, data?.costs.telefonos, data?.costs.direccion, data?.costs.contacto, data?.costs.pack]);
 
-  if (state.loading && !data) return <LoadingBlock label="Cargando plan y bolsa de créditos de la droguería" />;
+  useEffect(() => {
+    if (!data) return;
+    setLicenseUsersDraft(String(data.license.maxUsers));
+    setLicenseCreditsDraft(String(data.license.dailyCreditsPerUser));
+  }, [data?.tenantId, data?.license.maxUsers, data?.license.dailyCreditsPerUser]);
+
+  if (state.loading && !data) return <LoadingBlock label="Cargando licencia y consumo de créditos de la droguería" />;
   if (state.error && !data) return <ErrorBlock message={state.error} onRetry={state.reload} />;
   if (!data) return null;
 
-  const pool = data.pool;
-  const plan = pool.plan;
-  const total = pool.credits.included + pool.credits.bonus;
-  const pctUsed = total > 0 ? Math.min(100, (pool.credits.used / total) * 100) : 0;
-  const mrr = plan.priceUsd;
-  const seatsExceeded = pool.seatsExceeded;
-  const sellers = data.wallets.filter((wallet) => wallet.roleId === 'vendedor' && wallet.active).length;
+  const currentTenantId = selectedTenantId || data.tenantId || user?.tenantId || '';
+  const license = data.license;
+  const wallets = data.wallets;
+  const suggested = data.suggestedLicense ?? { maxUsers: 5, dailyCreditsPerUser: 50 };
+  const totalUsedToday = wallets.reduce((sum, wallet) => sum + wallet.usedToday, 0);
+  const totalRevealsToday = wallets.reduce((sum, wallet) => sum + wallet.revealsToday, 0);
+  const totalDailyCapacity = license.maxUsers * license.dailyCreditsPerUser;
+  const seatsExceeded = license.seatsExceeded;
+  const selectedTenant = (data.tenants ?? []).find((tenant) => tenant.id === currentTenantId) ?? data.tenant;
+  const licenseDirty =
+    Number(licenseUsersDraft) !== license.maxUsers || Number(licenseCreditsDraft) !== license.dailyCreditsPerUser;
 
   const patchCompany = async (payload: Record<string, unknown>, okMessage: string, key: string) => {
     setBusyAction(key);
     try {
-      const next = await api.patch<AdminCreditsData>('/admin/credits/company', payload);
+      const next = await api.patch<AdminCreditsData>('/admin/credits/company', { ...payload, tenantId: currentTenantId });
       state.setData(next);
       await reloadOwnWallet();
       toast(okMessage, 'success');
@@ -72,42 +92,43 @@ export function AdminCredits({
     }
   };
 
-  const handlePlanChange = async (planId: string) => {
-    const target = data.plans.find((item) => item.id === planId);
-    if (!target || target.id === plan.id) return;
-    if (
-      !window.confirm(
-        `¿Cambiar la droguería al plan ${target.name} ($${target.priceUsd}/mes, ${target.monthlyCredits} créditos compartidos)? El ciclo de consumo actual se reinicia.`,
-      )
-    ) {
-      return;
-    }
-    await patchCompany({ planId }, `Plan de la droguería cambiado a ${target.name}`, 'plan');
-  };
-
-  const handleBonus = async () => {
-    const delta = Number(bonusDraft.replace(',', '.'));
-    if (!Number.isFinite(delta) || delta === 0) {
-      toast('Ingresa una cantidad de créditos distinta de cero', 'warning');
-      return;
-    }
-    await patchCompany(
-      { bonusDelta: delta },
-      delta > 0 ? `+${delta} crédito(s) a la bolsa de la droguería` : `${delta} crédito(s) ajustados en la bolsa`,
-      'bonus',
-    );
-    setBonusDraft('');
-  };
-
   const handleReset = async () => {
-    if (!window.confirm('¿Reiniciar el ciclo y el consumo de créditos de la droguería? Los datos desbloqueados se conservan.')) return;
-    await patchCompany({ resetCycle: true }, 'Ciclo y consumo de la droguería reiniciados', 'reset');
+    if (!window.confirm('¿Reiniciar el consumo diario de créditos de todos los usuarios de la organización? Los datos desbloqueados se conservan.')) return;
+    await patchCompany({ resetDailyUsage: true }, 'Consumo diario de créditos reiniciado', 'reset');
+  };
+
+  const handleSaveLicense = async () => {
+    if (!isSuperadmin) return;
+    const maxUsers = Number(licenseUsersDraft);
+    if (!Number.isInteger(maxUsers) || maxUsers < 1 || maxUsers > 500) {
+      toast('La cantidad de usuarios de la licencia debe ser un entero entre 1 y 500.', 'error');
+      return;
+    }
+    const dailyCreditsPerUser = Number(licenseCreditsDraft);
+    if (!Number.isInteger(dailyCreditsPerUser) || dailyCreditsPerUser < 1 || dailyCreditsPerUser > 10000) {
+      toast('El máximo de créditos diarios por usuario debe ser un entero entre 1 y 10.000.', 'error');
+      return;
+    }
+    setSavingLicense(true);
+    try {
+      await api.patch(`/admin/tenants/${currentTenantId}/license`, { maxUsers, dailyCreditsPerUser });
+      toast(
+        `Licencia actualizada: ${maxUsers} usuario(s) y ${dailyCreditsPerUser} crédito(s) diarios por usuario.`,
+        'success',
+      );
+      state.reload();
+      await reloadOwnWallet();
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setSavingLicense(false);
+    }
   };
 
   const handleSaveCosts = async () => {
     setSavingCosts(true);
     try {
-      await api.patch('/admin/credits/costs', costDraft);
+      await api.patch('/admin/credits/costs', { ...costDraft, tenantId: currentTenantId });
       state.reload();
       await reloadOwnWallet();
       toast('Tarifas de datos actualizadas', 'success');
@@ -125,258 +146,221 @@ export function AdminCredits({
     costDraft.contacto !== data.costs.contacto ||
     costDraft.pack !== data.costs.pack;
 
-  const seatsLabel =
-    pool.seatsLimit === null
-      ? 'Vendedores ilimitados'
-      : `${fmtInt(pool.seatsUsed)} de ${fmtInt(pool.seatsLimit)} vendedores activos`;
-
   return (
     <div className="space-y-4">
       {!canManage && (
         <div className="flex items-start gap-2 rounded-lg border border-line bg-abyss-925/50 px-3.5 py-2.5 text-[12px] text-mist-500">
           <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          Puedes consultar el plan, la bolsa compartida y el consumo del equipo en modo lectura. Para cambiar el plan,
-          recargar créditos o ajustar tarifas necesitas el permiso «Gestionar créditos y planes».
+          Puedes consultar la licencia, el consumo diario y las salvaguardas en modo lectura. Para reiniciar el consumo o
+          ajustar tarifas necesitas el permiso «Gestionar créditos y tarifas».
         </div>
       )}
 
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
         <StatCard
-          label="Ingresos mensuales estimados"
-          value={fmtUsd(mrr)}
-          sub={`${plan.name} · ${data.wallets.length} usuario(s) en la plataforma`}
-          icon={TrendingUp}
-          tone="signal"
+          label="Licencia · usuarios activos"
+          value={`${fmtInt(license.activeUsers)} / ${fmtInt(license.maxUsers)}`}
+          sub={`${fmtInt(license.totalUsers)} cuenta(s) creadas · licencia manual`}
+          icon={Users}
+          tone={seatsExceeded ? 'amber' : 'signal'}
         />
         <StatCard
-          label="Créditos consumidos"
-          value={fmtInt(pool.credits.used)}
-          sub={`de ${fmtInt(total)} en el ciclo actual de la droguería`}
+          label="Créditos diarios por usuario"
+          value={fmtInt(license.dailyCreditsPerUser)}
+          sub="máximo diario · se renueva cada día"
           icon={Coins}
           tone="violet"
         />
         <StatCard
-          label="Créditos disponibles"
-          value={fmtInt(pool.credits.remaining)}
-          sub="bolsa compartida de la droguería (vendedores sin costo)"
+          label="Consumo de hoy del equipo"
+          value={fmtInt(totalUsedToday)}
+          sub={`de ${fmtInt(totalDailyCapacity)} crédito(s) diarios posibles`}
           icon={Database}
           tone="amber"
         />
         <StatCard
           label="Revelaciones hoy"
-          value={fmtInt(pool.today.reveals)}
-          sub={`límite diario compartido: ${fmtInt(plan.dailyRevealLimit)}`}
-          icon={Users}
+          value={fmtInt(totalRevealsToday)}
+          sub="los datos revelados quedan compartidos en la organización"
+          icon={TrendingUp}
           tone="default"
         />
       </div>
 
-      <Panel eyebrow="Monetización" title="Planes para droguerías" icon={Coins}>
-        <div className="grid gap-3 lg:grid-cols-3">
-          {data.plans.map((item) => {
-            const isCurrent = item.id === plan.id;
-            const seatsTag = item.seats === null ? 'Vendedores ilimitados' : `Hasta ${item.seats} vendedores`;
-            return (
-              <div
-                key={item.id}
-                className={cn(
-                  'flex flex-col rounded-lg border p-4',
-                  isCurrent ? 'border-signal/45 bg-signal/[0.05]' : 'border-line bg-abyss-925/50',
-                )}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-[13px] font-semibold text-mist-50">{item.name}</div>
-                    <div className="mt-0.5 text-[11.5px] leading-snug text-mist-500">{item.tagline}</div>
-                  </div>
-                  <Badge
-                    className={
-                      isCurrent
-                        ? 'border-signal/45 bg-signal/10 text-signal-bright'
-                        : 'border-line-strong bg-abyss-800 text-mist-400'
-                    }
-                  >
-                    {isCurrent ? 'Plan actual' : seatsTag}
-                  </Badge>
-                </div>
-                <div className="mt-3 flex items-baseline gap-1.5">
-                  <span className="nums text-[26px] font-semibold leading-none text-mist-50">${item.priceUsd}</span>
-                  <span className="text-[11.5px] text-mist-500">USD / mes por droguería</span>
-                </div>
-                <ul className="mt-3 flex-1 space-y-1.5 border-t border-line pt-3 text-[11.5px] text-mist-400">
-                  {item.features.map((feature) => (
-                    <li key={feature} className="flex items-start gap-1.5">
-                      <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-signal" />
-                      {feature}
-                    </li>
-                  ))}
-                </ul>
-                {canManage && (
-                  <button
-                    type="button"
-                    className={cn('btn btn-sm mt-3 w-full', isCurrent ? 'btn-ghost' : 'btn-primary')}
-                    disabled={isCurrent || busyAction !== null}
-                    onClick={() => void handlePlanChange(item.id)}
-                  >
-                    {isCurrent ? 'Plan vigente' : busyAction === 'plan' ? 'Cambiando…' : 'Elegir plan'}
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-        <div className="mt-4 flex items-start gap-2 rounded-lg border border-line bg-abyss-925/40 px-3.5 py-2.5 text-[11px] leading-relaxed text-mist-500">
-          <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-signal" />
-          <span>
-            <strong className="text-mist-300">Modelo droguería:</strong> un único plan y una bolsa de créditos compartida para
-            toda la droguería. La droguería paga la suscripción y los créditos; <strong className="text-mist-300">los vendedores
-            no pagan</strong> ni tienen saldo individual. Cada dato revelado se cobra una sola vez y queda desbloqueado para todo
-            el equipo.
-          </span>
-        </div>
-      </Panel>
-
       <Panel
-        eyebrow="Suscripción única"
-        title="Plan de la droguería y bolsa compartida"
-        icon={Coins}
+        eyebrow="Licencia manual · sin mensualidad ni pasarelas de pago"
+        title="Licencia de la organización"
+        icon={ShieldCheck}
         actions={
-          <button type="button" className="btn btn-xs btn-ghost" onClick={state.reload} disabled={state.loading}>
-            <RefreshCw className={cn('h-3 w-3', state.loading && 'animate-spin')} /> Actualizar
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isSuperadmin && (data.tenants?.length ?? 0) > 0 && (
+              <div className="flex items-center gap-2">
+                <label htmlFor="credits-tenant-select" className="text-[10.5px] font-medium text-mist-500">
+                  Organización
+                </label>
+                <select
+                  id="credits-tenant-select"
+                  className="input !w-auto !py-1.5 text-[11.5px]"
+                  value={currentTenantId}
+                  onChange={(event) => setSelectedTenantId(event.target.value)}
+                >
+                  {(data.tenants ?? []).map((tenant) => (
+                    <option key={tenant.id} value={tenant.id} disabled={!tenant.active && tenant.id !== currentTenantId}>
+                      {tenant.name}
+                      {tenant.active ? '' : ' (inactiva)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <button type="button" className="btn btn-xs btn-ghost" onClick={() => state.reload()} disabled={state.loading}>
+              <RefreshCw className={cn('h-3 w-3', state.loading && 'animate-spin')} /> Actualizar
+            </button>
+          </div>
         }
         bodyClassName="space-y-4"
       >
-        <div className="grid gap-4 xl:grid-cols-2">
-          <div className="space-y-3 rounded-lg border border-line bg-abyss-900/40 p-3.5">
-            <div className="label">Suscripción de la droguería</div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-[15px] font-semibold text-mist-50">{plan.name}</div>
-                <div className="mt-0.5 text-[11.5px] text-mist-500">{plan.tagline}</div>
-              </div>
-              <div className="text-right">
-                <div className="nums font-mono text-[20px] font-semibold text-mist-50">${plan.priceUsd}</div>
-                <div className="text-[10px] text-mist-500">USD/mes · único pagador</div>
-              </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-abyss-900/50 p-3.5">
+          <div className="min-w-0">
+            <div className="text-[14px] font-semibold text-mist-50">{selectedTenant?.name ?? 'Organización actual'}</div>
+            <div className="mt-0.5 text-[11px] text-mist-500">
+              {selectedTenant?.slug ? <span className="font-mono">{selectedTenant.slug} · </span> : null}
+              ID <span className="font-mono text-mist-300">{currentTenantId}</span>
             </div>
-            <div className="grid gap-2 sm:grid-cols-2">
-              <div className={cn('rounded-md border px-3 py-2', seatsExceeded ? 'border-rose-400/35 bg-rose-400/[0.07]' : 'border-line bg-abyss-925/60')}>
-                <div className="text-[10px] uppercase tracking-[0.08em] text-mist-500">Vendedores incluidos</div>
-                <div className="mt-0.5 text-[12.5px] font-semibold text-mist-100">{seatsLabel}</div>
-                <div className="mt-0.5 text-[10px] text-mist-500">
-                  {pool.seatsLimit === null ? 'Sin límite de vendedores activos' : 'Los vendedores usan la app sin pagar'}
-                </div>
-              </div>
-              <div className="rounded-md border border-line bg-abyss-925/60 px-3 py-2">
-                <div className="text-[10px] uppercase tracking-[0.08em] text-mist-500">Renovación del ciclo</div>
-                <div className="mt-0.5 text-[12.5px] font-semibold text-mist-100">{fmtDate(pool.period.end)}</div>
-                <div className="mt-0.5 text-[10px] text-mist-500">Ciclo de {data.safeguards.periodDays} días · renueva créditos</div>
-              </div>
-            </div>
-            {seatsExceeded && (
-              <div className="flex items-start gap-2 rounded-md border border-rose-400/35 bg-rose-400/10 px-3 py-2 text-[11px] leading-snug text-rose-200">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                Tienes {pool.seatsUsed} vendedores activos y el plan permite {pool.seatsLimit}. Mejora el plan o desactiva
-                vendedores para cumplir el límite.
-              </div>
-            )}
-            <p className="text-[10.5px] leading-relaxed text-mist-500">
-              Un solo pagador: la droguería. Los {fmtInt(sellers)} vendedor(es) activo(s) y el resto del equipo usan la
-              plataforma sin costo individual. Solo un administrador con «Gestionar créditos y planes» puede cambiar el plan o
-              recargar la bolsa.
-            </p>
-          </div>
-
-          <div className="space-y-3 rounded-lg border border-line bg-abyss-900/40 p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="label">Bolsa de créditos compartida</div>
-              <span className="text-[10.5px] text-mist-500">
-                {fmtInt(pool.credits.used)} usados de {fmtInt(total)}
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-mist-400">
+              <span className="chip">
+                <Users className="h-3 w-3 text-signal" /> {fmtInt(license.activeUsers)} de {fmtInt(license.maxUsers)} usuario(s) activo(s)
+              </span>
+              <span className="chip">
+                <Coins className="h-3 w-3 text-amber" /> {fmtInt(license.dailyCreditsPerUser)} créditos diarios por usuario
+              </span>
+              <span className="chip">
+                Capacidad diaria: {fmtInt(totalDailyCapacity)} créditos
               </span>
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="nums font-mono text-[24px] font-semibold leading-none text-mist-50">{fmtInt(pool.credits.remaining)}</span>
-              <span className="text-[11.5px] text-mist-500">créditos disponibles para todo el equipo</span>
-            </div>
-            <ProgressBar
-              value={pctUsed}
-              color={pctUsed >= 90 ? 'var(--chart-red)' : pctUsed >= 70 ? 'var(--chart-gold)' : 'var(--chart-blue)'}
-            />
-            <div className="text-[10.5px] text-mist-500">
-              {fmtInt(pool.credits.included)} incluidos en el plan
-              {pool.credits.bonus > 0 ? ` · +${fmtInt(pool.credits.bonus)} de recargas` : ''} · {fmtInt(pool.unlockedCount)} dato(s)
-              desbloqueado(s) para la droguería
-            </div>
-            <div className="grid grid-cols-3 gap-2 border-t border-line pt-3 text-center">
+          </div>
+          {seatsExceeded && (
+            <Badge className="border-amber/40 bg-amber/10 text-amber-soft">
+              <AlertTriangle className="h-3 w-3" /> Límite de usuarios excedido
+            </Badge>
+          )}
+        </div>
+
+        {seatsExceeded && (
+          <div className="flex items-start gap-2 rounded-md border border-rose-400/35 bg-rose-400/10 px-3 py-2 text-[11px] leading-snug text-rose-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            La organización tiene {license.activeUsers} usuario(s) activo(s) y la licencia permite {license.maxUsers}. Ajusta la
+            licencia o desactiva cuentas para volver al límite.
+          </div>
+        )}
+
+        {isSuperadmin ? (
+          <div className="space-y-3 rounded-lg border border-line bg-abyss-925/40 p-3.5">
+            <div className="grid gap-3 md:grid-cols-2">
               <div>
-                <div className="label !text-[9.5px]">Revelaciones hoy</div>
-                <div className="nums mt-1 text-[12px] font-semibold text-mist-100">
-                  {fmtInt(pool.today.reveals)}
-                  <span className="text-[10px] font-normal text-mist-500"> / {fmtInt(pool.limits.dailyRevealLimit)}</span>
-                </div>
-              </div>
-              <div>
-                <div className="label !text-[9.5px]">Catálogo hoy</div>
-                <div className="nums mt-1 text-[12px] font-semibold text-mist-100">
-                  {fmtInt(pool.today.catalogRows)}
-                  <span className="text-[10px] font-normal text-mist-500"> / {fmtInt(pool.limits.dailyCatalogRows)}</span>
-                </div>
-              </div>
-              <div>
-                <div className="label !text-[9.5px]">Exportado hoy</div>
-                <div className="nums mt-1 text-[12px] font-semibold text-mist-100">
-                  {fmtInt(pool.today.exportRows)}
-                  <span className="text-[10px] font-normal text-mist-500"> / {fmtInt(pool.limits.dailyExportRows)}</span>
-                </div>
-              </div>
-            </div>
-            {canManage && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
+                <label htmlFor="license-max-users" className="label mb-1.5 block">
+                  Cantidad de usuarios de la licencia
+                </label>
                 <input
+                  id="license-max-users"
                   type="number"
-                  className="input !w-[110px] !py-1.5"
-                  placeholder="Créditos"
-                  min={-10000}
-                  max={10000}
-                  value={bonusDraft}
-                  onChange={(event) => setBonusDraft(event.target.value)}
-                  aria-label="Créditos a recargar o ajustar en la bolsa de la droguería"
+                  min={1}
+                  max={500}
+                  step={1}
+                  className="input"
+                  value={licenseUsersDraft}
+                  onChange={(event) => setLicenseUsersDraft(event.target.value)}
+                  disabled={state.loading || savingLicense}
                 />
+                <div className="mt-1 text-[10.5px] text-mist-500">
+                  Cuentas activas permitidas (incluye invitaciones activas). Actualmente hay {fmtInt(license.activeUsers)} activa(s).
+                </div>
+              </div>
+              <div>
+                <label htmlFor="license-daily-credits" className="label mb-1.5 block">
+                  Máximo de créditos diarios por usuario
+                </label>
+                <input
+                  id="license-daily-credits"
+                  type="number"
+                  min={1}
+                  max={10000}
+                  step={1}
+                  className="input"
+                  value={licenseCreditsDraft}
+                  onChange={(event) => setLicenseCreditsDraft(event.target.value)}
+                  disabled={state.loading || savingLicense}
+                />
+                <div className="mt-1 text-[10.5px] text-mist-500">
+                  Cada usuario consume de su propio límite diario; se renueva automáticamente cada día.
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-abyss-900/50 px-3 py-2">
+              <div className="text-[11px] leading-relaxed text-mist-500">
+                <strong className="text-signal">Sugerido por Updata:</strong> {fmtInt(suggested.maxUsers)} usuario(s) y{' '}
+                {fmtInt(suggested.dailyCreditsPerUser)} crédito(s) diarios por usuario.
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => {
+                    setLicenseUsersDraft(String(suggested.maxUsers));
+                    setLicenseCreditsDraft(String(suggested.dailyCreditsPerUser));
+                  }}
+                  disabled={state.loading || savingLicense}
+                >
+                  Aplicar sugerido
+                </button>
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={busyAction !== null || !bonusDraft.trim()}
-                  onClick={() => void handleBonus()}
+                  onClick={() => void handleSaveLicense()}
+                  disabled={!licenseDirty || savingLicense || state.loading}
                 >
-                  {busyAction === 'bonus' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Coins className="h-3.5 w-3.5" />}
-                  Recargar bolsa
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost ml-auto"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleReset()}
-                  title="Reiniciar ciclo y consumo de la droguería"
-                >
-                  {busyAction === 'reset' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-                  Reiniciar ciclo
+                  {savingLicense ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                  Guardar licencia
                 </button>
               </div>
-            )}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="rounded-lg border border-line bg-abyss-925/50 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-mist-500">
+            Solo un superadministrador puede ajustar la cantidad de usuarios y el máximo de créditos diarios por usuario de la
+            licencia. Puedes reiniciar el consumo diario de la organización si tienes el permiso correspondiente.
+          </div>
+        )}
       </Panel>
 
-      <Panel eyebrow="Equipo" title="Usuarios de la droguería" icon={Users} noPadding>
+      <Panel
+        eyebrow="Equipo"
+        title="Usuarios y consumo diario"
+        icon={Users}
+        noPadding
+        actions={
+          canManage ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => void handleReset()}
+              disabled={busyAction !== null}
+              title="Reiniciar el consumo diario de créditos de todos los usuarios"
+            >
+              {busyAction === 'reset' ? <RefreshCw className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
+              Reiniciar consumo diario
+            </button>
+          ) : null
+        }
+      >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5 text-[11.5px] text-mist-500">
           <span>
-            <span className="font-medium text-mist-200">{fmtInt(data.wallets.length)}</span> usuario(s) en la plataforma ·{' '}
-            <span className="font-medium text-mist-200">{fmtInt(pool.seatsUsed)}</span> vendedor(es) activo(s)
-            {pool.seatsLimit !== null ? ` de ${fmtInt(pool.seatsLimit)} incluidos` : ' · vendedores ilimitados'}
+            <span className="font-medium text-mist-200">{fmtInt(wallets.length)}</span> usuario(s) en la organización ·{' '}
+            <span className="font-medium text-mist-200">{fmtInt(license.activeUsers)}</span> activo(s) de{' '}
+            <span className="font-medium text-mist-200">{fmtInt(license.maxUsers)}</span> en la licencia
           </span>
           <span className="inline-flex items-center gap-1.5 text-[10.5px] text-emerald-300">
-            <CheckCircle2 className="h-3.5 w-3.5" /> Vendedores sin costo individual
+            <CheckCircle2 className="h-3.5 w-3.5" /> Renovación diaria automática
           </span>
         </div>
         <div className="overflow-x-auto">
@@ -386,53 +370,58 @@ export function AdminCredits({
                 <th>Usuario</th>
                 <th>Rol</th>
                 <th>Estado</th>
-                <th>Tipo de acceso</th>
-                <th className="text-right">Consumo en el ciclo</th>
+                <th>Consumo hoy</th>
+                <th className="text-right">Restante hoy</th>
+                <th className="text-right">Revelaciones hoy</th>
               </tr>
             </thead>
             <tbody>
-              {data.wallets.map((wallet) => (
-                <tr key={wallet.userId}>
-                  <td className="max-w-[260px]">
-                    <div className="truncate text-[12.5px] font-medium text-mist-50">{wallet.name}</div>
-                    <div className="truncate text-[10.5px] text-mist-500">{wallet.email}</div>
-                  </td>
-                  <td>
-                    <Badge className="border-line-strong bg-abyss-800 text-mist-400">{wallet.roleName}</Badge>
-                  </td>
-                  <td>
-                    {wallet.active ? (
-                      <span className="inline-flex items-center gap-1.5 text-[11.5px] text-emerald-300">
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Activo
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 text-[11.5px] text-mist-500">
-                        <span className="h-1.5 w-1.5 rounded-full bg-mist-500" /> Inactivo
-                      </span>
-                    )}
-                  </td>
-                  <td className="text-[11.5px] text-mist-400">
-                    {wallet.roleId === 'vendedor' ? (
-                      <span className="inline-flex items-center gap-1.5 text-signal-bright">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Vendedor incluido en el plan
-                      </span>
-                    ) : (
-                      'Usuario del equipo'
-                    )}
-                  </td>
-                  <td className="nums text-right font-mono text-[11.5px] text-mist-100">
-                    {fmtInt(wallet.usedThisCycle)} créd.
-                    <span className="block text-[10px] font-normal text-mist-500">revelaciones del ciclo</span>
-                  </td>
-                </tr>
-              ))}
+              {wallets.map((wallet) => {
+                const pct = wallet.dailyLimit > 0 ? Math.min(100, (wallet.usedToday / wallet.dailyLimit) * 100) : 0;
+                return (
+                  <tr key={wallet.userId}>
+                    <td className="max-w-[260px]">
+                      <div className="truncate text-[12.5px] font-medium text-mist-50">{wallet.name}</div>
+                      <div className="truncate text-[10.5px] text-mist-500">{wallet.email}</div>
+                    </td>
+                    <td>
+                      <Badge className="border-line-strong bg-abyss-800 text-mist-400">{wallet.roleName}</Badge>
+                    </td>
+                    <td>
+                      {wallet.active ? (
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-emerald-300">
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Activo
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-mist-500">
+                          <span className="h-1.5 w-1.5 rounded-full bg-mist-500" /> Inactivo
+                        </span>
+                      )}
+                    </td>
+                    <td className="min-w-[170px]">
+                      <div className="nums text-[11.5px] font-medium text-mist-100">
+                        {fmtInt(wallet.usedToday)} / {fmtInt(wallet.dailyLimit)} créd.
+                      </div>
+                      <div className="mt-1 max-w-[150px]">
+                        <ProgressBar
+                          value={pct}
+                          color={pct >= 90 ? 'var(--chart-red)' : pct >= 70 ? 'var(--chart-gold)' : 'var(--chart-blue)'}
+                        />
+                      </div>
+                    </td>
+                    <td className="nums text-right font-mono text-[11.5px] text-mist-100">{fmtInt(wallet.remainingToday)}</td>
+                    <td className="nums text-right font-mono text-[11.5px] text-mist-300">{fmtInt(wallet.revealsToday)}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
         <div className="border-t border-line px-4 py-3 text-[10.5px] leading-relaxed text-mist-500">
-          Los vendedores no tienen plan, saldo ni cobro individual: su operación diaria (CRM, rutero, visitas, cobros, inventario)
-          es gratuita y las revelaciones que hacen consumen de la bolsa compartida de la droguería. El consumo por usuario se
-          calcula con las revelaciones del ciclo actual.
+          Cada usuario consume créditos de su propio máximo diario de{' '}
+          <strong className="text-mist-300">{fmtInt(license.dailyCreditsPerUser)} crédito(s)</strong>. Las revelaciones descuentan
+          créditos según la tarifa por dato y los campos desbloqueados quedan disponibles para toda la organización. No hay cobro
+          individual ni mensualidad.
         </div>
       </Panel>
 
@@ -462,18 +451,23 @@ export function AdminCredits({
                 value={costDraft[key]}
                 onChange={(event) => setCostDraft((prev) => ({ ...prev, [key]: Number(event.target.value) }))}
               />
-              <div className="mt-1 text-[10.5px] text-mist-500">créditos de la bolsa de la droguería</div>
+              <div className="mt-1 text-[10.5px] text-mist-500">créditos diarios del usuario</div>
             </div>
           ))}
         </div>
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
           <p className="max-w-xl text-[10.5px] leading-relaxed text-mist-500">
-            Las tarifas nuevas aplican a las próximas revelaciones y se descuentan de la bolsa compartida de la droguería. El pack
+            Las tarifas nuevas aplican a las próximas revelaciones y se descuentan del máximo diario de cada usuario. El pack
             nunca cuesta más que la suma de los campos bloqueados. Los datos de visitadores médicos se cobran al doble de la
-            tarifa base (×{pool.costMultipliers?.visitadoresMedicos ?? 2}). Los campos sin información no consumen créditos.
+            tarifa base (×{2}). Los campos sin información no consumen créditos.
           </p>
           {canManage && (
-            <button type="button" className="btn btn-sm btn-primary" disabled={!costsDirty || savingCosts} onClick={() => void handleSaveCosts()}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={!costsDirty || savingCosts}
+              onClick={() => void handleSaveCosts()}
+            >
               {savingCosts ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} Guardar tarifas
             </button>
           )}
@@ -482,14 +476,28 @@ export function AdminCredits({
 
       <Panel eyebrow="Protección de datos" title="Salvaguardas activas" icon={ShieldCheck}>
         <div className="space-y-2.5">
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
               <div className="label !text-[10px]">Máx. filas por exportación</div>
               <div className="nums mt-1 font-mono text-[16px] font-semibold text-mist-50">{data.safeguards.maxRowsPerExport}</div>
             </div>
             <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
-              <div className="label !text-[10px]">Trazabilidad CSV</div>
-              <div className="mt-1 text-[12.5px] font-semibold text-mist-50">trace id por usuario</div>
+              <div className="label !text-[10px]">Catálogo diario</div>
+              <div className="nums mt-1 font-mono text-[16px] font-semibold text-mist-50">
+                {fmtInt(data.safeguards.dailyCatalogRows)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
+              <div className="label !text-[10px]">Exportación diaria</div>
+              <div className="nums mt-1 font-mono text-[16px] font-semibold text-mist-50">
+                {fmtInt(data.safeguards.dailyExportRows)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5">
+              <div className="label !text-[10px]">Tope revelaciones/usuario/día</div>
+              <div className="nums mt-1 font-mono text-[16px] font-semibold text-mist-50">
+                {fmtInt(data.safeguards.dailyRevealsPerUser)}
+              </div>
             </div>
           </div>
           <ul className="space-y-2 text-[11.5px] leading-relaxed text-mist-400">

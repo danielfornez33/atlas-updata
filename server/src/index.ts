@@ -47,14 +47,7 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.use(
-  express.json({
-    limit: '6mb',
-    verify: (req, _res, buf) => {
-      (req as typeof req & { rawBody?: string }).rawBody = buf.toString('utf8');
-    },
-  }),
-);
+app.use(express.json({ limit: '6mb' }));
 
 app.use((req, res, next) => {
   if (req.path.startsWith('/api')) {

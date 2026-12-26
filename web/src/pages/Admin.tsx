@@ -4,7 +4,6 @@ import {
   Activity,
   Check,
   Coins,
-  CreditCard,
   Lock,
   Pencil,
   Plug,
@@ -27,7 +26,6 @@ import type { AdminUser, AuditEntry, PermissionDef, RoleDef, RolesResponse } fro
 import { AdminCredits } from '../components/AdminCredits';
 import { AdminIntegrations } from '../components/AdminIntegrations';
 import { AdminApi } from '../components/AdminApi';
-import { AdminBilling } from '../components/AdminBilling';
 import {
   Badge,
   EmptyState,
@@ -39,7 +37,7 @@ import {
   StatCard,
 } from '../components/ui';
 
-type AdminTab = 'users' | 'roles' | 'audit' | 'credits' | 'billing' | 'integrations' | 'api';
+type AdminTab = 'users' | 'roles' | 'audit' | 'credits' | 'integrations' | 'api';
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -77,21 +75,15 @@ const AUDIT_LABELS: Record<string, string> = {
   'auth.2fa_enabled': '2FA activado',
   'auth.2fa_disabled': '2FA desactivado',
   'auth.2fa_failed': 'Código 2FA inválido',
-  'billing.invoice_create': 'Factura creada',
-  'billing.invoice_void': 'Factura anulada',
-  'billing.payment_report': 'Pago reportado',
-  'billing.payment_approve': 'Pago aprobado',
-  'billing.payment_reject': 'Pago rechazado',
-  'billing.subscription': 'Suscripción actualizada',
   'webhook.create': 'Webhook creado',
   'webhook.update': 'Webhook actualizado',
   'webhook.delete': 'Webhook eliminado',
   'webhook.rotate': 'Secreto de webhook rotado',
   'webhook.test': 'Prueba de webhook',
   'credits.reveal': 'Datos revelados',
-  'credits.plan': 'Plan de créditos',
-  'credits.grant': 'Bonificación de créditos',
-  'credits.reset': 'Ciclo de créditos',
+  'credits.plan': 'Plan anterior',
+  'credits.grant': 'Bonificación anterior',
+  'credits.reset': 'Consumo diario reiniciado',
   'credits.costs': 'Tarifas de datos',
   'export.guard': 'Exportación CSV',
   'security.rate_limit': 'Límite de peticiones',
@@ -110,6 +102,7 @@ const AUDIT_LABELS: Record<string, string> = {
   'integration.connector_sync': 'Sincronización de conector ERP',
   'integration.connector_sync_error': 'Error de conector ERP',
   'tenant.create': 'Organización creada',
+  'tenant.license_update': 'Licencia actualizada',
   'api_key.create': 'Clave de API creada',
   'api_key.update': 'Clave de API actualizada',
   'api_key.rotate': 'Clave de API rotada',
@@ -142,8 +135,8 @@ export default function AdminPage() {
   const canViewRoles = can(['admin.users.view', 'admin.users.manage', 'admin.roles.manage']);
   const canManageRoles = can('admin.roles.manage');
   const canAudit = can('admin.audit.view');
-  const canViewBilling = can('admin.billing.view');
-  const canManageBilling = can('admin.billing.manage');
+  const canViewCredits = can(['admin.credits.view', 'admin.credits.manage']);
+  const canManageCredits = can('admin.credits.manage');
   const canViewIntegrations = can(['admin.integrations.view', 'admin.integrations.manage']);
   const canManageIntegrations = can('admin.integrations.manage');
   const canViewApiKeys = can(['admin.integrations.view', 'admin.integrations.manage']);
@@ -155,16 +148,15 @@ export default function AdminPage() {
     if (canUsers) list.push({ id: 'users', label: 'Usuarios', icon: Users });
     if (canViewRoles) list.push({ id: 'roles', label: 'Roles y permisos', icon: ShieldCheck });
     if (canAudit) list.push({ id: 'audit', label: 'Actividad', icon: Activity });
-    if (canViewBilling) list.push({ id: 'credits', label: 'Créditos y planes', icon: Coins });
-    if (canViewBilling) list.push({ id: 'billing', label: 'Facturación', icon: CreditCard });
+    if (canViewCredits) list.push({ id: 'credits', label: 'Licencias y créditos', icon: Coins });
     if (canViewIntegrations) list.push({ id: 'integrations', label: 'Integraciones ERP', icon: Plug });
     if (canViewApiKeys) list.push({ id: 'api', label: 'API para apps', icon: Webhook });
     return list;
-  }, [canUsers, canViewRoles, canAudit, canViewBilling, canViewIntegrations, canViewApiKeys]);
+  }, [canUsers, canViewRoles, canAudit, canViewCredits, canViewIntegrations, canViewApiKeys]);
 
   const initialTab = (() => {
     const value = searchParams.get('tab');
-    return value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'billing' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
+    return value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
   })();
   const [tabChoice, setTabChoice] = useState<AdminTab | null>(initialTab);
   const activeTab: AdminTab = tabChoice && tabs.some((t) => t.id === tabChoice) ? tabChoice : (tabs[0]?.id ?? 'audit');
@@ -232,7 +224,7 @@ export default function AdminPage() {
           <div className="label mb-1.5">Administración · Seguridad e integraciones</div>
           <h1 className="text-[24px] font-semibold tracking-[-0.01em] text-mist-50 lg:text-[27px]">Administración</h1>
           <p className="mt-1 max-w-2xl text-[12.5px] leading-relaxed text-mist-500">
-            Gestiona las cuentas de tu organización, el esquema de roles, los permisos granulares, los créditos y la conexión con
+            Gestiona las cuentas de tu organización, el esquema de roles, los permisos granulares, la licencia con sus créditos diarios y la conexión con
             el ERP de la droguería. Los cambios quedan registrados en la actividad del sistema.
           </p>
         </div>
@@ -336,8 +328,7 @@ export default function AdminPage() {
         <AuditSection items={auditState.data?.items ?? []} loading={auditState.loading} error={auditState.error} reload={auditState.reload} />
       )}
 
-      {activeTab === 'credits' && <AdminCredits canManage={canManageBilling} toast={toast} />}
-      {activeTab === 'billing' && <AdminBilling canManage={canManageBilling} toast={toast} />}
+      {activeTab === 'credits' && <AdminCredits canManage={canManageCredits} toast={toast} />}
       {activeTab === 'integrations' && <AdminIntegrations canManage={canManageIntegrations} toast={toast} />}
       {activeTab === 'api' && <AdminApi canManage={canManageApiKeys} toast={toast} />}
 

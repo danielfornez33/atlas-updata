@@ -48,7 +48,7 @@ const ENDPOINTS: Array<{ method: string; path: string; scope: ApiScope | '—'; 
   { method: 'GET', path: '/catalog/entities', scope: 'catalog:read', description: 'Búsqueda paginada: q, tipo, estado, segmento, page, pageSize, sort.' },
   { method: 'GET', path: '/catalog/entities/:cod', scope: 'catalog:read', description: 'Ficha de una entidad (contactos protegidos).' },
   { method: 'GET', path: '/catalog/entities/:cod/intel', scope: 'catalog:read', description: 'Inteligencia de mercado de la entidad (meses=1..36).' },
-  { method: 'GET', path: '/credits', scope: 'credits:read', description: 'Plan, saldo compartido, consumo y movimientos recientes.' },
+  { method: 'GET', path: '/credits', scope: 'credits:read', description: 'Licencia, créditos diarios, consumo y movimientos recientes.' },
   { method: 'POST', path: '/credits/reveal', scope: 'contacts:reveal', description: 'Revela un campo de contacto consumiendo créditos: { cod_entidad, field }.' },
   { method: 'GET', path: '/rates/bcv', scope: 'rates:read', description: 'Tasas oficiales BCV de Dólar y Euro.' },
   { method: 'GET', path: '/erp/status', scope: 'erp:read', description: 'Estado del snapshot ERP, origen, conteos y conectores.' },
@@ -91,7 +91,7 @@ export function AdminApi({
   const [whName, setWhName] = useState('');
   const [whUrl, setWhUrl] = useState('');
   const [whDescription, setWhDescription] = useState('');
-  const [whEvents, setWhEvents] = useState<string[]>(['payment.approved', 'erp.sync.error']);
+  const [whEvents, setWhEvents] = useState<string[]>(['erp.sync.ok', 'erp.sync.error']);
   const [whSecret, setWhSecret] = useState<{ secret: string; webhook: WebhookRecord } | null>(null);
   const [whBusy, setWhBusy] = useState<string | null>(null);
 

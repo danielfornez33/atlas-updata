@@ -6,6 +6,7 @@ import {
   Building2,
   CheckCircle2,
   CloudDownload,
+  Coins,
   Copy,
   Database,
   Eye,
@@ -26,6 +27,7 @@ import {
   Store,
   Trash2,
   Unplug,
+  Users,
   XCircle,
   type LucideIcon,
 } from 'lucide-react';
@@ -530,12 +532,15 @@ export function AdminIntegrations({
   const [showTenantForm, setShowTenantForm] = useState(false);
   const [tenantName, setTenantName] = useState('');
   const [tenantSlug, setTenantSlug] = useState('');
+  const [tenantMaxUsers, setTenantMaxUsers] = useState('5');
+  const [tenantDailyCredits, setTenantDailyCredits] = useState('50');
   const [creatingTenant, setCreatingTenant] = useState(false);
 
   const currentTenantId = data?.tenantId || selectedTenantId || '';
   const isSuperadmin = user?.roleId === 'superadmin';
   const tenantList = data?.tenants ?? [];
   const effectiveSelectorValue = selectedTenantId || data?.tenantId || user?.tenantId || '';
+  const suggestedLicense = data?.suggestedLicense ?? { maxUsers: 5, dailyCreditsPerUser: 50 };
 
   const copy = async (text: string, label: string) => {
     try {
@@ -558,20 +563,34 @@ export function AdminIntegrations({
       toast('Indica el nombre de la organización (mínimo 2 caracteres).', 'error');
       return;
     }
+    const maxUsers = Number(tenantMaxUsers);
+    if (!Number.isInteger(maxUsers) || maxUsers < 1 || maxUsers > 500) {
+      toast('La cantidad de usuarios de la licencia debe ser un entero entre 1 y 500.', 'error');
+      return;
+    }
+    const dailyCreditsPerUser = Number(tenantDailyCredits);
+    if (!Number.isInteger(dailyCreditsPerUser) || dailyCreditsPerUser < 1 || dailyCreditsPerUser > 10000) {
+      toast('El máximo de créditos diarios por usuario debe ser un entero entre 1 y 10.000.', 'error');
+      return;
+    }
     setCreatingTenant(true);
     try {
       const res = await api.post<{ tenant: Tenant }>('/admin/tenants', {
         name: tenantName.trim(),
         slug: tenantSlug.trim() || undefined,
+        maxUsers,
+        dailyCreditsPerUser,
       });
-      toast(`Organización «${res.tenant.name}» creada. Ahora puedes configurar su ERP.`, 'success');
+      toast(
+        `Organización «${res.tenant.name}» creada con licencia para ${res.tenant.maxUsers} usuario(s) y ${res.tenant.dailyCreditsPerUser} crédito(s) diarios por usuario.`,
+        'success',
+      );
       setTenantName('');
       setTenantSlug('');
       setShowTenantForm(false);
       setSelectedTenantId(res.tenant.id);
       setCreatedKey(null);
       setOriginPick(null);
-      if (res.tenant.id === selectedTenantId) state.reload();
     } catch (error) {
       toast(errorMessage(error), 'error');
     } finally {
@@ -683,6 +702,12 @@ export function AdminIntegrations({
             <div className="mt-0.5 text-[11px] leading-snug text-mist-500">
               ID <span className="font-mono text-mist-300">{data.tenantId ?? currentTenantId}</span> · los datos, conexiones y credenciales de esta organización quedan aislados del resto.
             </div>
+            {data.tenant && (
+              <div className="mt-1 text-[11px] text-mist-500">
+                Licencia manual: <strong className="text-mist-200">{fmtInt(data.tenant.maxUsers)} usuario(s)</strong> ·{' '}
+                <strong className="text-mist-200">{fmtInt(data.tenant.dailyCreditsPerUser)} crédito(s) diarios</strong> por usuario
+              </div>
+            )}
           </div>
           {isSuperadmin && tenantList.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -702,7 +727,20 @@ export function AdminIntegrations({
                   </option>
                 ))}
               </select>
-              <button type="button" className="btn btn-sm" onClick={() => setShowTenantForm((value) => !value)}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  setShowTenantForm((value) => {
+                    const next = !value;
+                    if (next) {
+                      setTenantMaxUsers(String(suggestedLicense.maxUsers));
+                      setTenantDailyCredits(String(suggestedLicense.dailyCreditsPerUser));
+                    }
+                    return next;
+                  })
+                }
+              >
                 <Plus className="h-3.5 w-3.5" /> Nueva organización
               </button>
             </div>
@@ -714,36 +752,90 @@ export function AdminIntegrations({
         </div>
 
         {isSuperadmin && showTenantForm && (
-          <div className="grid gap-3 rounded-lg border border-line bg-abyss-925/50 p-3.5 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
-            <div>
-              <label htmlFor="tenant-name" className="label mb-1.5 block">
-                Nombre de la droguería / organización <span className="text-rose-300">*</span>
-              </label>
-              <input
-                id="tenant-name"
-                className="input"
-                value={tenantName}
-                onChange={(event) => setTenantName(event.target.value)}
-                placeholder="Droguería Los Andes, C.A."
-                maxLength={80}
-              />
+          <div className="space-y-3 rounded-lg border border-line bg-abyss-925/50 p-3.5">
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <div>
+                <label htmlFor="tenant-name" className="label mb-1.5 block">
+                  Nombre de la droguería / organización <span className="text-rose-300">*</span>
+                </label>
+                <input
+                  id="tenant-name"
+                  className="input"
+                  value={tenantName}
+                  onChange={(event) => setTenantName(event.target.value)}
+                  placeholder="Droguería Los Andes, C.A."
+                  maxLength={80}
+                />
+              </div>
+              <div>
+                <label htmlFor="tenant-slug" className="label mb-1.5 block">
+                  Identificador (slug) opcional
+                </label>
+                <input
+                  id="tenant-slug"
+                  className="input"
+                  value={tenantSlug}
+                  onChange={(event) => setTenantSlug(event.target.value)}
+                  placeholder="drogueria-los-andes"
+                  maxLength={40}
+                />
+              </div>
+              <div>
+                <label htmlFor="tenant-max-users" className="label mb-1.5 block">
+                  <Users className="mr-1 inline h-3 w-3" /> Cantidad de usuarios (licencia) <span className="text-rose-300">*</span>
+                </label>
+                <input
+                  id="tenant-max-users"
+                  type="number"
+                  min={1}
+                  max={500}
+                  step={1}
+                  className="input"
+                  value={tenantMaxUsers}
+                  onChange={(event) => setTenantMaxUsers(event.target.value)}
+                />
+              </div>
+              <div>
+                <label htmlFor="tenant-daily-credits" className="label mb-1.5 block">
+                  <Coins className="mr-1 inline h-3 w-3" /> Créditos diarios máx. por usuario <span className="text-rose-300">*</span>
+                </label>
+                <input
+                  id="tenant-daily-credits"
+                  type="number"
+                  min={1}
+                  max={10000}
+                  step={1}
+                  className="input"
+                  value={tenantDailyCredits}
+                  onChange={(event) => setTenantDailyCredits(event.target.value)}
+                />
+              </div>
             </div>
-            <div>
-              <label htmlFor="tenant-slug" className="label mb-1.5 block">
-                Identificador (slug) opcional
-              </label>
-              <input
-                id="tenant-slug"
-                className="input"
-                value={tenantSlug}
-                onChange={(event) => setTenantSlug(event.target.value)}
-                placeholder="drogueria-los-andes"
-                maxLength={40}
-              />
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-abyss-900/50 px-3 py-2">
+              <div className="text-[11px] leading-relaxed text-mist-500">
+                <strong className="text-signal">Sugerido por Updata:</strong> {fmtInt(suggestedLicense.maxUsers)} usuario(s) y{' '}
+                {fmtInt(suggestedLicense.dailyCreditsPerUser)} crédito(s) diarios por usuario. Capacidad diaria total:{' '}
+                <strong className="text-mist-200">
+                  {fmtInt(Math.max(0, Number(tenantMaxUsers) || 0) * Math.max(0, Number(tenantDailyCredits) || 0))} crédito(s)
+                </strong>
+                .
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => {
+                    setTenantMaxUsers(String(suggestedLicense.maxUsers));
+                    setTenantDailyCredits(String(suggestedLicense.dailyCreditsPerUser));
+                  }}
+                >
+                  Usar sugerido
+                </button>
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void createTenant()} disabled={creatingTenant}>
+                  {creatingTenant ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />} Crear organización
+                </button>
+              </div>
             </div>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => void createTenant()} disabled={creatingTenant}>
-              {creatingTenant ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />} Crear organización
-            </button>
           </div>
         )}
       </Panel>

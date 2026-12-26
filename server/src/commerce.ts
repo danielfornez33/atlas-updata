@@ -3,14 +3,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR, normalizeText } from './catalog.js';
 import { HttpError } from './workspace.js';
-import { DEFAULT_TENANT_ID } from './tenants.js';
+import { DEFAULT_TENANT_ID, getTenantLicense, type TenantLicense } from './tenants.js';
 import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
-/* Planes de droguería, bolsa compartida de créditos y salvaguardas     */
+/* Licencia manual por organización, créditos diarios y salvaguardas    */
 /* ------------------------------------------------------------------ */
 
-export type PlanId = 'basico' | 'profesional' | 'enterprise';
 export type PremiumField = 'email' | 'telefonos' | 'direccion' | 'contacto';
 export type RevealRequest = PremiumField | 'pack';
 
@@ -23,82 +22,6 @@ export const FIELD_LABELS: Record<PremiumField, string> = {
   contacto: 'Persona de contacto',
 };
 
-export interface PlanDef {
-  id: PlanId;
-  name: string;
-  tagline: string;
-  priceUsd: number;
-  monthlyCredits: number;
-  dailyRevealLimit: number;
-  dailyExportRows: number;
-  dailyCatalogRows: number;
-  /** Número máximo de vendedores activos incluidos; null = ilimitados. */
-  seats: number | null;
-  features: string[];
-}
-
-export const PLANS: PlanDef[] = [
-  {
-    id: 'basico',
-    name: 'Droguería Inicio',
-    tagline: 'Para droguerías que empiezan a ordenar su operación comercial',
-    priceUsd: 19,
-    monthlyCredits: 60,
-    dailyRevealLimit: 30,
-    dailyExportRows: 150,
-    dailyCatalogRows: 2500,
-    seats: 3,
-    features: [
-      'Hasta 3 vendedores incluidos',
-      '60 créditos/mes compartidos',
-      '30 revelaciones/día',
-      '150 filas de exportación/día',
-      '2.500 filas de catálogo/día',
-      'CRM, cartera y rutero offline',
-    ],
-  },
-  {
-    id: 'profesional',
-    name: 'Droguería Comercial',
-    tagline: 'Para droguerías con preventa y cobranza en la calle',
-    priceUsd: 49,
-    monthlyCredits: 250,
-    dailyRevealLimit: 80,
-    dailyExportRows: 600,
-    dailyCatalogRows: 5000,
-    seats: 8,
-    features: [
-      'Hasta 8 vendedores incluidos',
-      '250 créditos/mes compartidos',
-      '80 revelaciones/día',
-      '600 filas de exportación/día',
-      '5.000 filas de catálogo/día',
-      'Inteligencia de farmacias, supervisión y cobranza',
-    ],
-  },
-  {
-    id: 'enterprise',
-    name: 'Droguería Corporativo',
-    tagline: 'Para cadenas y distribuidores multi-sucursal',
-    priceUsd: 129,
-    monthlyCredits: 1000,
-    dailyRevealLimit: 250,
-    dailyExportRows: 3000,
-    dailyCatalogRows: 20000,
-    seats: null,
-    features: [
-      'Vendedores ilimitados',
-      '1.000 créditos/mes compartidos',
-      '250 revelaciones/día',
-      '3.000 filas de exportación/día',
-      '20.000 filas de catálogo/día',
-      'Multi-sucursal, integración ERP, API y reportes',
-    ],
-  },
-];
-
-export const DEFAULT_COMPANY_PLAN: PlanId = 'profesional';
-
 export interface CostTable {
   email: number;
   telefonos: number;
@@ -108,15 +31,19 @@ export interface CostTable {
 }
 
 const DEFAULT_COSTS: CostTable = { email: 3, telefonos: 2, direccion: 1, contacto: 2, pack: 6 };
-const PERIOD_DAYS = 30;
 const MAX_EXPORT_ROWS_PER_REQUEST = 200;
+
+/** Salvaguardas generales de la plataforma (independientes de la licencia). */
+export const PLATFORM_DAILY_CATALOG_ROWS = 20_000;
+export const PLATFORM_DAILY_EXPORT_ROWS = 3_000;
+export const PLATFORM_DAILY_REVEALS = 500;
 
 export interface CreditTransaction {
   id: string;
   at: string;
   userId: string;
   userName: string;
-  type: 'reveal' | 'grant' | 'plan' | 'reset' | 'export';
+  type: 'reveal' | 'grant' | 'plan' | 'reset' | 'export' | 'config';
   credits: number;
   detail: string;
   traceId?: string;
@@ -131,17 +58,19 @@ interface DayCounters {
   exports: number;
 }
 
-/** Billetera única de la droguería (bolsa compartida por todo el equipo). */
+export interface UserDailyUsage {
+  day: string;
+  creditsUsed: number;
+  reveals: number;
+}
+
+/** Almacén de datos desbloqueados y salvaguardas de la organización. */
 interface Wallet {
   userId: string;
   tenantId: string;
-  planId: PlanId;
-  periodStart: string;
-  periodEnd: string;
-  bonusCredits: number;
-  usedThisPeriod: number;
   unlocked: Record<string, string[]>;
   counters: DayCounters;
+  dailyByUser: Record<string, UserDailyUsage>;
   createdAt: string;
   updatedAt: string;
 }
@@ -153,30 +82,34 @@ interface CommerceStore {
 }
 
 export interface WalletSummary {
-  plan: PlanDef;
-  plans: PlanDef[];
-  credits: { included: number; bonus: number; used: number; remaining: number };
+  license: TenantLicense;
+  credits: { dailyLimit: number; usedToday: number; remainingToday: number; revealsToday: number };
   costs: CostTable;
   costMultipliers: { visitadoresMedicos: number };
-  /** true: los créditos pertenecen a la bolsa compartida de la droguería. */
-  pooled: boolean;
-  payer: 'drogueria';
-  period: { start: string; end: string };
+  /** true: los datos revelados quedan desbloqueados para toda la organización. */
+  sharedUnlocked: boolean;
   unlockedCount: number;
-  limits: { dailyRevealLimit: number; dailyExportRows: number; dailyCatalogRows: number; maxRowsPerExport: number };
+  limits: {
+    dailyCatalogRows: number;
+    dailyExportRows: number;
+    dailyReveals: number;
+    maxRowsPerExport: number;
+  };
   today: { reveals: number; catalogRows: number; exportRows: number; exports: number };
   transactions: CreditTransaction[];
 }
 
-export interface AdminWalletRow extends WalletSummary {
+export interface AdminWalletRow {
   userId: string;
   name: string;
   email: string;
   roleId: string;
   roleName: string;
   active: boolean;
-  /** Créditos consumidos por este usuario durante el ciclo actual. */
-  usedThisCycle: number;
+  usedToday: number;
+  revealsToday: number;
+  dailyLimit: number;
+  remainingToday: number;
 }
 
 const COMMERCE_FILE = path.join(DATA_DIR, 'commerce.json');
@@ -185,70 +118,89 @@ function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function addDaysIso(days: number): string {
-  return new Date(Date.now() + days * 86_400_000).toISOString();
+function positiveInt(value: unknown, fallback: number): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : fallback;
 }
 
-function freshCounters(): DayCounters {
-  return { day: todayKey(), reveals: 0, catalogRows: 0, exportRows: 0, exports: 0 };
+function freshCounters(day = todayKey()): DayCounters {
+  return { day, reveals: 0, catalogRows: 0, exportRows: 0, exports: 0 };
 }
 
-function freshPool(tenantId: string = DEFAULT_TENANT_ID, planId: PlanId = DEFAULT_COMPANY_PLAN): Wallet {
+function freshPool(tenantId: string = DEFAULT_TENANT_ID): Wallet {
   const now = new Date().toISOString();
   return {
     userId: 'company',
     tenantId,
-    planId,
-    periodStart: now,
-    periodEnd: addDaysIso(PERIOD_DAYS),
-    bonusCredits: 0,
-    usedThisPeriod: 0,
     unlocked: {},
     counters: freshCounters(),
+    dailyByUser: {},
     createdAt: now,
     updatedAt: now,
   };
 }
 
-function normalizePool(raw: Partial<Wallet> | undefined, tenantId: string): Wallet {
+function normalizePool(raw: unknown, tenantId: string): Wallet {
   const base = freshPool(tenantId);
   if (!raw || typeof raw !== 'object') return base;
-  const plan = getPlan(String(raw.planId ?? '')) ? (String(raw.planId) as PlanId) : base.planId;
+  const input = raw as Partial<Wallet> & {
+    counters?: Partial<DayCounters>;
+    dailyByUser?: Record<string, Partial<UserDailyUsage>>;
+  };
+  const unlocked: Record<string, string[]> = {};
+  if (input.unlocked && typeof input.unlocked === 'object') {
+    for (const [cod, fields] of Object.entries(input.unlocked)) {
+      if (!cod.trim() || !Array.isArray(fields)) continue;
+      const clean = [...new Set(fields.map((field) => String(field)).filter(Boolean))];
+      if (clean.length) unlocked[cod] = clean;
+    }
+  }
+  const counters =
+    input.counters && input.counters.day === todayKey()
+      ? {
+          day: todayKey(),
+          reveals: positiveInt(input.counters.reveals, 0),
+          catalogRows: positiveInt(input.counters.catalogRows, 0),
+          exportRows: positiveInt(input.counters.exportRows, 0),
+          exports: positiveInt(input.counters.exports, 0),
+        }
+      : freshCounters();
+  const dailyByUser: Record<string, UserDailyUsage> = {};
+  if (input.dailyByUser && typeof input.dailyByUser === 'object') {
+    for (const [userId, usage] of Object.entries(input.dailyByUser)) {
+      if (!userId.trim() || !usage || typeof usage !== 'object' || typeof usage.day !== 'string') continue;
+      dailyByUser[userId] = {
+        day: usage.day,
+        creditsUsed: positiveInt(usage.creditsUsed, 0),
+        reveals: positiveInt(usage.reveals, 0),
+      };
+    }
+  }
   return {
     userId: 'company',
     tenantId,
-    planId: plan,
-    periodStart: typeof raw.periodStart === 'string' ? raw.periodStart : base.periodStart,
-    periodEnd: typeof raw.periodEnd === 'string' ? raw.periodEnd : base.periodEnd,
-    bonusCredits: Number.isFinite(Number(raw.bonusCredits)) ? Math.max(0, Number(raw.bonusCredits)) : 0,
-    usedThisPeriod: Number.isFinite(Number(raw.usedThisPeriod)) ? Math.max(0, Number(raw.usedThisPeriod)) : 0,
-    unlocked: raw.unlocked && typeof raw.unlocked === 'object' ? raw.unlocked : {},
-    counters: raw.counters && typeof raw.counters === 'object' ? { ...freshCounters(), ...raw.counters } : freshCounters(),
-    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : base.createdAt,
-    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : base.updatedAt,
+    unlocked,
+    counters,
+    dailyByUser,
+    createdAt: typeof input.createdAt === 'string' ? input.createdAt : base.createdAt,
+    updatedAt: typeof input.updatedAt === 'string' ? input.updatedAt : base.updatedAt,
   };
 }
 
-export function getPlan(planId: string): PlanDef | undefined {
-  return PLANS.find((plan) => plan.id === planId);
-}
-
-export function getPlans(): PlanDef[] {
-  return PLANS;
-}
-
-function bestPlanForWallets(wallets: Array<Partial<Wallet>>): PlanId {
-  const rank: Record<string, number> = { basico: 0, profesional: 1, enterprise: 2 };
-  let best: PlanId = DEFAULT_COMPANY_PLAN;
-  let bestRank = -1;
-  for (const wallet of wallets) {
-    const r = rank[String(wallet.planId ?? '')] ?? 0;
-    if (r > bestRank) {
-      bestRank = r;
-      best = getPlan(String(wallet.planId ?? '')) ? (String(wallet.planId) as PlanId) : DEFAULT_COMPANY_PLAN;
+function normalizeStoredStore(input: unknown): CommerceStore {
+  const parsed = input && typeof input === 'object' ? (input as Partial<CommerceStore>) : {};
+  const pools: Record<string, Wallet> = {};
+  if (parsed.pools && typeof parsed.pools === 'object') {
+    for (const [tenantId, pool] of Object.entries(parsed.pools)) {
+      if (tenantId.trim() && pool && typeof pool === 'object') pools[tenantId] = normalizePool(pool, tenantId);
     }
   }
-  return best;
+  if (Object.keys(pools).length === 0) pools[DEFAULT_TENANT_ID] = freshPool(DEFAULT_TENANT_ID);
+  return {
+    pools,
+    costs: { ...DEFAULT_COSTS, ...(parsed.costs ?? {}) },
+    transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+  };
 }
 
 function loadStore(): CommerceStore {
@@ -256,7 +208,7 @@ function loadStore(): CommerceStore {
     if (fs.existsSync(COMMERCE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(COMMERCE_FILE, 'utf8')) as Partial<CommerceStore> & {
         pool?: Partial<Wallet>;
-        wallets?: Record<string, Wallet>;
+        wallets?: Record<string, Partial<Wallet>>;
       };
       const transactions = Array.isArray(parsed.transactions)
         ? parsed.transactions.map((tx) => ({ ...tx, tenantId: tx.tenantId ?? DEFAULT_TENANT_ID }))
@@ -278,19 +230,20 @@ function loadStore(): CommerceStore {
         };
       }
       // Migración desde el modelo anterior (billeteras separadas por usuario):
-      // se agrupan por tenant y se unen los datos ya desbloqueados del equipo.
+      // se conservan los datos desbloqueados por organización.
       const legacyWallets = parsed.wallets && typeof parsed.wallets === 'object' ? Object.values(parsed.wallets) : [];
       if (legacyWallets.length) {
-        const byTenant = new Map<string, Wallet[]>();
+        const byTenant = new Map<string, Partial<Wallet>[]>();
         for (const wallet of legacyWallets) {
-          const tenantId = (wallet as Partial<Wallet>).tenantId || DEFAULT_TENANT_ID;
+          if (!wallet || typeof wallet !== 'object') continue;
+          const tenantId = wallet.tenantId || DEFAULT_TENANT_ID;
           const list = byTenant.get(tenantId) ?? [];
           list.push(wallet);
           byTenant.set(tenantId, list);
         }
         const pools: Record<string, Wallet> = {};
         for (const [tenantId, wallets] of byTenant) {
-          const pool = freshPool(tenantId, bestPlanForWallets(wallets));
+          const pool = freshPool(tenantId);
           for (const wallet of wallets) {
             for (const [cod, fields] of Object.entries(wallet.unlocked ?? {})) {
               pool.unlocked[cod] = [...new Set([...(pool.unlocked[cod] ?? []), ...fields])];
@@ -305,22 +258,6 @@ function loadStore(): CommerceStore {
     console.warn('[commerce] no se pudo leer commerce.json, se reinicia:', (error as Error).message);
   }
   return { pools: { [DEFAULT_TENANT_ID]: freshPool(DEFAULT_TENANT_ID) }, costs: { ...DEFAULT_COSTS }, transactions: [] };
-}
-
-function normalizeStoredStore(input: unknown): CommerceStore {
-  const parsed = input && typeof input === 'object' ? (input as Partial<CommerceStore>) : {};
-  const pools: Record<string, Wallet> = {};
-  if (parsed.pools && typeof parsed.pools === 'object') {
-    for (const [tenantId, pool] of Object.entries(parsed.pools)) {
-      if (tenantId.trim() && pool && typeof pool === 'object') pools[tenantId] = pool;
-    }
-  }
-  if (Object.keys(pools).length === 0) pools[DEFAULT_TENANT_ID] = freshPool(DEFAULT_TENANT_ID);
-  return {
-    pools,
-    costs: { ...DEFAULT_COSTS, ...(parsed.costs ?? {}) },
-    transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-  };
 }
 
 let store: CommerceStore = loadStore();
@@ -363,72 +300,51 @@ function resetDailyCountersIfNeeded(wallet: Wallet): boolean {
   return false;
 }
 
-function rolloverIfNeeded(wallet: Wallet): boolean {
-  let changed = resetDailyCountersIfNeeded(wallet);
-  if (Date.parse(wallet.periodEnd) <= Date.now()) {
-    const periodMs = PERIOD_DAYS * 86_400_000;
-    let start = Date.parse(wallet.periodEnd);
-    while (start + periodMs <= Date.now()) start += periodMs;
-    wallet.periodStart = new Date(start).toISOString();
-    wallet.periodEnd = new Date(start + periodMs).toISOString();
-    wallet.usedThisPeriod = 0;
-    changed = true;
-    addTransaction({
-      userId: 'company',
-      userName: 'Sistema',
-      tenantId: wallet.tenantId,
-      type: 'reset',
-      credits: 0,
-      detail: `Nuevo ciclo mensual de la droguería iniciado (${PERIOD_DAYS} días)`,
-    });
-  }
-  return changed;
-}
-
-/**
- * Devuelve la billetera compartida de la droguería. Todos los usuarios de la
- * empresa consumen de la misma bolsa; los vendedores no tienen plan ni pago
- * individual. Se conserva la firma (userId, roleId) por compatibilidad.
- */
-function ensureWallet(_userId?: string, _roleId?: string, tenantId: string = DEFAULT_TENANT_ID): Wallet {
+function ensureWallet(tenantId: string = DEFAULT_TENANT_ID): Wallet {
   const key = tenantId || DEFAULT_TENANT_ID;
   if (!store.pools) store.pools = {};
   if (!store.pools[key]) store.pools[key] = freshPool(key);
   const wallet = store.pools[key];
-  let changed = false;
-  if (rolloverIfNeeded(wallet)) changed = true;
-  if (changed) {
+  if (resetDailyCountersIfNeeded(wallet)) {
     wallet.updatedAt = new Date().toISOString();
     persist();
   }
   return wallet;
 }
 
-function creditsRemaining(wallet: Wallet, plan: PlanDef): number {
-  return Math.max(0, plan.monthlyCredits + wallet.bonusCredits - wallet.usedThisPeriod);
+function peekDaily(wallet: Wallet, userId: string): UserDailyUsage {
+  const day = todayKey();
+  const current = wallet.dailyByUser[userId];
+  if (!current || current.day !== day) return { day, creditsUsed: 0, reveals: 0 };
+  return current;
 }
 
-function summarizeWallet(wallet: Wallet, _userId: string): WalletSummary {
-  const plan = getPlan(wallet.planId) ?? PLANS[0];
+function ensureDailyMutable(wallet: Wallet, userId: string): UserDailyUsage {
+  const current = peekDaily(wallet, userId);
+  if (wallet.dailyByUser[userId]?.day !== current.day) wallet.dailyByUser[userId] = current;
+  return current;
+}
+
+function summarizeWallet(wallet: Wallet, userId: string): WalletSummary {
+  const license = getTenantLicense(wallet.tenantId);
+  const daily = peekDaily(wallet, userId);
+  const dailyLimit = license.dailyCreditsPerUser;
   return {
-    plan,
-    plans: PLANS,
+    license,
     credits: {
-      included: plan.monthlyCredits,
-      bonus: wallet.bonusCredits,
-      used: wallet.usedThisPeriod,
-      remaining: creditsRemaining(wallet, plan),
+      dailyLimit,
+      usedToday: daily.creditsUsed,
+      remainingToday: Math.max(0, dailyLimit - daily.creditsUsed),
+      revealsToday: daily.reveals,
     },
     costs: { ...store.costs },
     costMultipliers: { visitadoresMedicos: VISITADOR_COST_MULTIPLIER },
-    pooled: true,
-    payer: 'drogueria',
-    period: { start: wallet.periodStart, end: wallet.periodEnd },
+    sharedUnlocked: true,
     unlockedCount: Object.values(wallet.unlocked).reduce((acc, fields) => acc + fields.length, 0),
     limits: {
-      dailyRevealLimit: plan.dailyRevealLimit,
-      dailyExportRows: plan.dailyExportRows,
-      dailyCatalogRows: plan.dailyCatalogRows,
+      dailyCatalogRows: PLATFORM_DAILY_CATALOG_ROWS,
+      dailyExportRows: PLATFORM_DAILY_EXPORT_ROWS,
+      dailyReveals: PLATFORM_DAILY_REVEALS,
       maxRowsPerExport: MAX_EXPORT_ROWS_PER_REQUEST,
     },
     today: {
@@ -441,34 +357,18 @@ function summarizeWallet(wallet: Wallet, _userId: string): WalletSummary {
   };
 }
 
-export function getWalletSummary(userId: string, roleId?: string, tenantId: string = DEFAULT_TENANT_ID): WalletSummary {
-  const wallet = ensureWallet(userId, roleId, tenantId);
+export function getWalletSummary(userId: string, _roleId?: string, tenantId: string = DEFAULT_TENANT_ID): WalletSummary {
+  const wallet = ensureWallet(tenantId);
   return summarizeWallet(wallet, userId);
 }
 
-export function getCompanyPlan(tenantId: string = DEFAULT_TENANT_ID): PlanDef {
-  const wallet = ensureWallet('company', undefined, tenantId);
-  return getPlan(wallet.planId) ?? PLANS[0];
-}
-
-/** Valida el límite de vendedores activos del plan de la droguería. */
-export function assertVendedorSeat(activeSellersAfterChange: number, tenantId: string = DEFAULT_TENANT_ID): void {
-  const plan = getCompanyPlan(tenantId);
-  if (plan.seats !== null && activeSellersAfterChange > plan.seats) {
-    throw new HttpError(
-      422,
-      `El plan ${plan.name} permite hasta ${plan.seats} vendedores activos. Mejora el plan de la droguería para agregar más vendedores.`,
-    );
-  }
-}
-
-/** Datos desbloqueados: son de la droguería y quedan disponibles para todo el equipo del tenant. */
+/** Datos desbloqueados: son de la organización y quedan disponibles para todo el equipo. */
 export function getUnlockedFields(_userId: string, codEntidad: string, tenantId: string = DEFAULT_TENANT_ID): string[] {
   return store.pools?.[tenantId || DEFAULT_TENANT_ID]?.unlocked?.[codEntidad] ?? [];
 }
 
 /* ------------------------------------------------------------------ */
-/* Revelación de datos premium con créditos                             */
+/* Revelación de datos premium con créditos diarios por usuario         */
 /* ------------------------------------------------------------------ */
 
 export const VISITADOR_COST_MULTIPLIER = 2;
@@ -495,9 +395,9 @@ export function revealContactFields(input: {
   tenantId?: string;
   contact: { email: string | null; telefonos: string | null; direccion: string | null; contacto: string | null };
 }) {
-  const { userId, roleId, userName, codEntidad, request, contact } = input;
-  const wallet = ensureWallet(userId, roleId, input.tenantId);
-  const plan = getPlan(wallet.planId) ?? PLANS[0];
+  const { userId, userName, codEntidad, request, contact } = input;
+  const wallet = ensureWallet(input.tenantId);
+  const license = getTenantLicense(wallet.tenantId);
   const costMultiplier = premiumCostMultiplier(input.entityType);
   const requestedFields: PremiumField[] = request === 'pack' ? [...PREMIUM_FIELDS] : [request];
 
@@ -517,25 +417,26 @@ export function revealContactFields(input: {
 
   let charged = 0;
   if (missing.length > 0) {
-    const remainingDaily = plan.dailyRevealLimit - wallet.counters.reveals;
-    if (missing.length > remainingDaily) {
+    const daily = ensureDailyMutable(wallet, userId);
+    if (daily.reveals + missing.length > PLATFORM_DAILY_REVEALS) {
       throw new HttpError(
         429,
-        `Alcanzaste el límite diario de ${plan.dailyRevealLimit} revelaciones del plan ${plan.name}. Podrás revelar más datos mañana o mejorar el plan de la droguería.`,
+        `Alcanzaste el límite diario de ${PLATFORM_DAILY_REVEALS} revelaciones de la plataforma. Podrás revelar más datos mañana.`,
       );
     }
     const cost = computeRevealCost(missing, request, costMultiplier);
-    const remaining = creditsRemaining(wallet, plan);
-    if (cost > remaining) {
+    const remainingDaily = Math.max(0, license.dailyCreditsPerUser - daily.creditsUsed);
+    if (cost > remainingDaily) {
       throw new HttpError(
         402,
-        `Créditos insuficientes: esta revelación cuesta ${cost} crédito(s) y a la droguería le quedan ${remaining} en la bolsa compartida. Pide una recarga al administrador.`,
+        `Créditos diarios insuficientes: esta revelación cuesta ${cost} crédito(s) y te quedan ${remainingDaily} de tu límite de ${license.dailyCreditsPerUser} créditos diarios por usuario. Podrás continuar mañana o solicitar un ajuste de licencia al administrador.`,
       );
     }
     charged = cost;
-    wallet.usedThisPeriod += cost;
-    wallet.unlocked[codEntidad] = [...new Set([...unlockedSet, ...missing])];
+    daily.creditsUsed += cost;
+    daily.reveals += missing.length;
     wallet.counters.reveals += missing.length;
+    wallet.unlocked[codEntidad] = [...new Set([...unlockedSet, ...missing])];
     addTransaction({
       userId,
       userName,
@@ -566,23 +467,22 @@ export function revealContactFields(input: {
 }
 
 /* ------------------------------------------------------------------ */
-/* Salvaguardas: cuotas diarias de catálogo, exportación y auditoría    */
+/* Salvaguardas: cuotas diarias de catálogo y exportación               */
 /* ------------------------------------------------------------------ */
 
 export function consumeCatalogRows(
-  userId: string,
-  roleId: string | undefined,
+  _userId: string,
+  _roleId: string | undefined,
   rows: number,
   unlimited = false,
   tenantId: string = DEFAULT_TENANT_ID,
 ) {
-  const wallet = ensureWallet(userId, roleId, tenantId);
-  const plan = getPlan(wallet.planId) ?? PLANS[0];
-  const limit = plan.dailyCatalogRows;
+  const wallet = ensureWallet(tenantId);
+  const limit = PLATFORM_DAILY_CATALOG_ROWS;
   if (!unlimited && wallet.counters.catalogRows + rows > limit) {
     throw new HttpError(
       429,
-      `Límite diario de consulta del catálogo alcanzado (${limit.toLocaleString('es-VE')} filas en el plan ${plan.name}). Refina tu búsqueda con filtros o inténtalo mañana.`,
+      `Límite diario de consulta del catálogo alcanzado (${limit.toLocaleString('es-VE')} filas). Refina tu búsqueda con filtros o inténtalo mañana.`,
     );
   }
   wallet.counters.catalogRows += rows;
@@ -606,18 +506,17 @@ export function consumeExportRows(input: {
   rows: number;
   tenantId?: string;
 }) {
-  const { userId, roleId, userName, scope, rows } = input;
+  const { userId, userName, scope, rows } = input;
   if (!Number.isFinite(rows) || rows < 1) throw new HttpError(422, 'La exportación no contiene filas.');
   if (rows > MAX_EXPORT_ROWS_PER_REQUEST) {
     throw new HttpError(422, `Máximo ${MAX_EXPORT_ROWS_PER_REQUEST} filas por exportación. Filtra mejor tus resultados.`);
   }
-  const wallet = ensureWallet(userId, roleId, input.tenantId);
-  const plan = getPlan(wallet.planId) ?? PLANS[0];
-  const limit = plan.dailyExportRows;
+  const wallet = ensureWallet(input.tenantId);
+  const limit = PLATFORM_DAILY_EXPORT_ROWS;
   if (wallet.counters.exportRows + rows > limit) {
     throw new HttpError(
       429,
-      `Límite diario de exportación alcanzado (${limit.toLocaleString('es-VE')} filas en el plan ${plan.name}). Hoy ya exportaste ${wallet.counters.exportRows.toLocaleString('es-VE')} filas.`,
+      `Límite diario de exportación alcanzado (${limit.toLocaleString('es-VE')} filas). Hoy ya exportaste ${wallet.counters.exportRows.toLocaleString('es-VE')} filas.`,
     );
   }
   wallet.counters.exportRows += rows;
@@ -647,135 +546,76 @@ export function consumeExportRows(input: {
 }
 
 /* ------------------------------------------------------------------ */
-/* Administración de créditos (bolsa única de la droguería)             */
+/* Administración de licencia manual y consumo diario                  */
 /* ------------------------------------------------------------------ */
 
 export function getAdminCredits(
   users: Array<{ id: string; name: string; email: string; roleId: string; roleName: string; active?: boolean }>,
   tenantId: string = DEFAULT_TENANT_ID,
 ) {
-  const pool = ensureWallet('company', undefined, tenantId);
-  const summary = summarizeWallet(pool, 'company');
-  const plan = summary.plan;
-  const seatsUsed = users.filter((user) => user.roleId === 'vendedor' && user.active !== false).length;
-  const cycleStart = Date.parse(pool.periodStart);
-  const usageByUser = new Map<string, number>();
-  for (const tx of store.transactions) {
-    if ((tx.tenantId ?? DEFAULT_TENANT_ID) !== tenantId) continue;
-    if (tx.type !== 'reveal' || tx.credits >= 0) continue;
-    if (Number.isFinite(cycleStart) && Date.parse(tx.at) < cycleStart) continue;
-    usageByUser.set(tx.userId, (usageByUser.get(tx.userId) ?? 0) + Math.abs(tx.credits));
-  }
-  const wallets: AdminWalletRow[] = users.map((user) => ({
-    userId: user.id,
-    name: user.name,
-    email: user.email,
-    roleId: user.roleId,
-    roleName: user.roleName,
-    active: user.active !== false,
-    usedThisCycle: usageByUser.get(user.id) ?? 0,
-    ...summary,
-  }));
+  const wallet = ensureWallet(tenantId);
+  const license = getTenantLicense(tenantId);
+  const activeUsers = users.filter((user) => user.active !== false).length;
+  const wallets: AdminWalletRow[] = users.map((user) => {
+    const daily = peekDaily(wallet, user.id);
+    const dailyLimit = license.dailyCreditsPerUser;
+    return {
+      userId: user.id,
+      name: user.name,
+      email: user.email,
+      roleId: user.roleId,
+      roleName: user.roleName,
+      active: user.active !== false,
+      usedToday: daily.creditsUsed,
+      revealsToday: daily.reveals,
+      dailyLimit,
+      remainingToday: Math.max(0, dailyLimit - daily.creditsUsed),
+    };
+  });
   return {
-    plans: PLANS,
-    costs: { ...store.costs },
-    pool: {
-      ...summary,
-      seatsUsed,
-      seatsLimit: plan.seats,
-      seatsExceeded: plan.seats !== null && seatsUsed > plan.seats,
+    license: {
+      ...license,
+      activeUsers,
+      totalUsers: users.length,
+      seatsExceeded: activeUsers > license.maxUsers,
     },
+    costs: { ...store.costs },
     wallets,
     transactions: store.transactions.filter((tx) => (tx.tenantId ?? DEFAULT_TENANT_ID) === tenantId).slice(0, 120),
     safeguards: {
       maxRowsPerExport: MAX_EXPORT_ROWS_PER_REQUEST,
-      periodDays: PERIOD_DAYS,
+      dailyCatalogRows: PLATFORM_DAILY_CATALOG_ROWS,
+      dailyExportRows: PLATFORM_DAILY_EXPORT_ROWS,
+      dailyRevealsPerUser: PLATFORM_DAILY_REVEALS,
       notes: [
-        'La droguería paga un único plan con una bolsa de créditos compartida para todo su equipo; los vendedores no pagan ni tienen saldo individual.',
-        'Las revelaciones se cobran una sola vez por entidad y el dato queda desbloqueado para toda la droguería.',
-        'Cada plan define el máximo de vendedores activos y límites diarios compartidos de revelaciones, filas de catálogo y filas de exportación.',
-        'Las exportaciones CSV quedan registradas con un trace id por usuario y están limitadas por filas y por día.',
+        'La licencia es manual: el superadministrador define la cantidad de usuarios y el máximo de créditos diarios por usuario.',
+        'Cada usuario consume su propio máximo diario de créditos; los datos revelados quedan desbloqueados para toda la organización.',
+        'Los créditos diarios se renuevan automáticamente cada día. No hay mensualidad, facturación automática ni pasarelas de pago.',
         'Los datos de contacto de visitadores médicos se cobran al doble de la tarifa base.',
+        'Las exportaciones CSV quedan registradas con un trace id por usuario y están limitadas por filas y por día.',
         'Sin permiso «Ver datos de contacto» los campos premium nunca se envían al navegador.',
       ],
     },
   };
 }
 
-export function setWalletPlan(
+export function resetWalletUsage(
   _userId: string,
   _roleId: string | undefined,
-  planId: string,
-  actorName: string,
-  actorId: string,
-  tenantId: string = DEFAULT_TENANT_ID,
-) {
-  const plan = getPlan(planId);
-  if (!plan) throw new HttpError(422, 'Plan inválido.');
-  const wallet = ensureWallet('company', undefined, tenantId);
-  wallet.planId = plan.id;
-  wallet.periodStart = new Date().toISOString();
-  wallet.periodEnd = addDaysIso(PERIOD_DAYS);
-  wallet.usedThisPeriod = 0;
-  wallet.updatedAt = new Date().toISOString();
-  addTransaction({
-    userId: actorId,
-    userName: actorName,
-    tenantId: wallet.tenantId,
-    type: 'plan',
-    credits: 0,
-    detail: `Plan de la droguería cambiado a ${plan.name} (${plan.monthlyCredits} créditos/mes compartidos · ${
-      plan.seats === null ? 'vendedores ilimitados' : `hasta ${plan.seats} vendedores`
-    })`,
-  });
-  persist();
-  return { userId: 'company', tenantId: wallet.tenantId, planId: plan.id, actorId };
-}
-
-export function grantBonusCredits(
-  userId: string,
-  roleId: string | undefined,
-  delta: number,
   actorName: string,
   tenantId: string = DEFAULT_TENANT_ID,
 ) {
-  const amount = Math.trunc(Number(delta));
-  if (!Number.isFinite(amount) || amount === 0) throw new HttpError(422, 'Indica una cantidad de créditos distinta de cero.');
-  if (Math.abs(amount) > 50_000) throw new HttpError(422, 'La bonificación máxima es de 50.000 créditos.');
-  const wallet = ensureWallet(userId, roleId, tenantId);
-  wallet.bonusCredits = Math.max(0, wallet.bonusCredits + amount);
-  wallet.updatedAt = new Date().toISOString();
-  addTransaction({
-    userId,
-    userName: actorName,
-    tenantId: wallet.tenantId,
-    type: 'grant',
-    credits: amount,
-    detail: amount > 0 ? `Recarga de ${amount} crédito(s) a la bolsa de la droguería` : `Ajuste de ${Math.abs(amount)} crédito(s) en la bolsa de la droguería`,
-  });
-  persist();
-  return wallet;
-}
-
-export function resetWalletUsage(
-  userId: string,
-  roleId: string | undefined,
-  actorName: string,
-  tenantId: string = DEFAULT_TENANT_ID,
-) {
-  const wallet = ensureWallet(userId, roleId, tenantId);
-  wallet.periodStart = new Date().toISOString();
-  wallet.periodEnd = addDaysIso(PERIOD_DAYS);
-  wallet.usedThisPeriod = 0;
+  const wallet = ensureWallet(tenantId);
+  wallet.dailyByUser = {};
   wallet.counters = freshCounters();
   wallet.updatedAt = new Date().toISOString();
   addTransaction({
-    userId,
+    userId: 'system',
     userName: actorName,
     tenantId: wallet.tenantId,
     type: 'reset',
     credits: 0,
-    detail: 'Ciclo y consumo de la droguería reiniciados por administración',
+    detail: 'Consumo diario de créditos reiniciado por administración',
   });
   persist();
   return wallet;
@@ -797,7 +637,7 @@ export function updateCosts(patch: Record<string, unknown>, actorName: string, t
     userId: 'system',
     userName: actorName,
     tenantId,
-    type: 'plan',
+    type: 'config',
     credits: 0,
     detail: `Tarifas de datos actualizadas (correo ${next.email}, teléfono ${next.telefonos}, dirección ${next.direccion}, contacto ${next.contacto}, pack ${next.pack})`,
   });

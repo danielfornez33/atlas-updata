@@ -36,10 +36,8 @@ import * as apiKeys from './apiKeys.js';
 import { runWithTenant } from './tenantContext.js';
 import * as notifications from './notifications.js';
 import * as webhooks from './webhooks.js';
-import * as billing from './billing.js';
 import * as mailer from './mailer.js';
 import * as push from './push.js';
-import * as stripe from './stripe.js';
 import { persistenceStatus } from './persistence.js';
 import { redisStatus } from './redisCache.js';
 import { buildOpenApiSpec } from './openapi.js';
@@ -428,7 +426,7 @@ export function createApiRouter(): Router {
   // Protección CSRF por origen para mutaciones con sesión web (no aplica a API v1 ni push ERP).
   router.use((req, res, next) => {
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
-    if (req.path.startsWith('/v1') || req.path.startsWith('/integrations/') || req.path.startsWith('/auth/') || req.path.startsWith('/webhooks/')) {
+    if (req.path.startsWith('/v1') || req.path.startsWith('/integrations/') || req.path.startsWith('/auth/')) {
       return next();
     }
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
@@ -632,68 +630,6 @@ a{color:var(--green)}
         `Snapshot ERP ${result.version} (${keyTenant.name}): ${result.counts.cuentas} cuentas, ${result.counts.pedidos} pedidos, ${result.counts.cuentas_por_cobrar} CxC, ${result.counts.inventario} lotes`,
       );
       res.json({ ok: true, ...result });
-    }),
-  );
-
-  /* ------------------- Webhook de pagos Stripe --------------------- */
-
-  router.post(
-    '/webhooks/stripe',
-    ah(async (req, res) => {
-      const secret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
-      if (!stripe.isStripeConfigured() || !secret) {
-        throw new workspace.HttpError(503, 'Stripe no está configurado en el servidor.');
-      }
-      const signature = req.headers['stripe-signature'];
-      const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
-      if (typeof signature !== 'string' || !stripe.verifyStripeSignature(rawBody, signature, secret)) {
-        throw new workspace.HttpError(400, 'Firma de webhook de Stripe inválida.');
-      }
-      const event = (req.body ?? {}) as Record<string, unknown>;
-      const type = String(event.type ?? '');
-      if (type !== 'checkout.session.completed' && type !== 'checkout.session.async_payment_succeeded') {
-        res.json({ received: true, ignored: type });
-        return;
-      }
-      const data = event.data && typeof event.data === 'object' ? (event.data as Record<string, unknown>) : {};
-      const session = data.object && typeof data.object === 'object' ? (data.object as Record<string, unknown>) : {};
-      const metadata = session.metadata && typeof session.metadata === 'object' ? (session.metadata as Record<string, unknown>) : {};
-      const tenantId = String(metadata.tenantId ?? session.client_reference_id ?? '');
-      const invoiceId = String(metadata.invoiceId ?? session.client_reference_id ?? '');
-      const paymentStatus = String(session.payment_status ?? 'paid');
-      if (paymentStatus !== 'paid' && paymentStatus !== 'no_payment_required') {
-        res.json({ received: true, deferred: paymentStatus });
-        return;
-      }
-      if (!tenantId || !invoiceId) throw new workspace.HttpError(400, 'Sesión de Stripe sin metadata de factura.');
-      const tenant = tenants.getTenant(tenantId);
-      if (!tenant) throw new workspace.HttpError(404, 'Organización de la sesión de Stripe no encontrada.');
-      const result = billing.markInvoicePaidExternally(tenantId, invoiceId, {
-        method: 'otro',
-        reference: String(session.id ?? session.payment_intent ?? 'stripe'),
-        actorName: 'Stripe',
-        notes: `Pago con tarjeta confirmado por Stripe (${String(session.payment_intent ?? session.id ?? '')})`,
-      });
-      if (!result.alreadyPaid) {
-        auth.recordAudit(
-          null,
-          'billing.stripe_payment',
-          `Pago Stripe confirmado · ${tenant.name} · factura ${result.invoice.number} · USD ${result.invoice.amountUsd.toFixed(2)} · plan ${result.planName}`,
-        );
-        notifyBillingPeople(tenantId, '', {
-          title: 'Pago con tarjeta aprobado',
-          message: `Stripe confirmó el pago de USD ${result.invoice.amountUsd.toFixed(2)} (factura ${result.invoice.number}). Plan activo: ${result.planName}.`,
-          kind: 'success',
-        });
-        if (result.payment) {
-          void webhooks.dispatchEvent(tenantId, 'payment.approved', {
-            payment: result.payment,
-            invoice: result.invoice,
-            subscription: result.subscription,
-          });
-        }
-      }
-      res.json({ received: true });
     }),
   );
 
@@ -1010,27 +946,6 @@ a{color:var(--green)}
     notifications.createNotifications(recipients, content);
   }
 
-  function notifyPlatformSuperadmins(content: {
-    title: string;
-    message: string;
-    kind?: notifications.NotificationKind;
-    link?: string | null;
-  }): void {
-    const recipients = auth
-      .listUsers()
-      .filter((user) => user.active && user.roleId === 'superadmin')
-      .map((user) => ({ tenantId: user.tenantId, userId: user.id }));
-    notifications.createNotifications(recipients, content);
-  }
-
-  function requirePlatformAdmin(req: Request, res: Response, next: NextFunction): void {
-    if (req.user?.roleId !== 'superadmin') {
-      res.status(403).json({ error: 'Solo el superadministrador de la plataforma puede realizar esta acción.', code: 'FORBIDDEN' });
-      return;
-    }
-    next();
-  }
-
   router.post(
     '/auth/password',
     ah(async (req, res) => {
@@ -1269,7 +1184,7 @@ a{color:var(--green)}
         sort,
         rank: firstString(req.query.rank) === 'relevance' || sort === 'relevance',
       });
-      // Salvaguarda anti-scraping: cuota diaria de filas de catálogo según plan
+      // Salvaguarda anti-scraping: cuota diaria de filas de catálogo de la plataforma
       commerce.consumeCatalogRows(
         req.user!.id,
         req.user!.roleId,
@@ -1473,29 +1388,23 @@ a{color:var(--green)}
 
   router.get('/admin/users', canViewUsers, (req, res) => {
     const tenantId = selectedTenantId(req);
-    res.json({ users: auth.listUsers(tenantId), tenantId });
+    res.json({
+      users: auth.listUsers(tenantId),
+      tenantId,
+      tenant: tenants.getTenant(tenantId),
+      license: tenants.getTenantLicense(tenantId),
+    });
   });
-  function activeSellerCount(tenantId: string, excludeId?: string): number {
-    return auth
-      .listUsers(tenantId)
-      .filter((user) => user.id !== excludeId && user.roleId === 'vendedor' && user.active).length;
-  }
 
   router.post('/admin/users', canManageUsers, (req, res) => {
     const tenantId = selectedTenantId(req, { allowBody: true });
     const body: Record<string, unknown> = { ...((req.body ?? {}) as Record<string, unknown>), tenantId };
-    if (String(body.roleId ?? '') === 'vendedor' && body.active !== false) {
-      commerce.assertVendedorSeat(activeSellerCount(tenantId) + 1, tenantId);
-    }
     const user = auth.createUser(body, req.user!);
     res.status(201).json({ user });
   });
   router.post('/admin/users/invite', canManageUsers, ah(async (req, res) => {
     const tenantId = selectedTenantId(req, { allowBody: true });
     const body: Record<string, unknown> = { ...((req.body ?? {}) as Record<string, unknown>), tenantId };
-    if (String(body.roleId ?? '') === 'vendedor' && body.active !== false) {
-      commerce.assertVendedorSeat(activeSellerCount(tenantId) + 1, tenantId);
-    }
     const result = await auth.inviteUser(body, req.user!);
     void webhooks.dispatchEvent(tenantId, 'user.invited', {
       userId: result.user.id,
@@ -1523,16 +1432,6 @@ a{color:var(--green)}
       }
       throw new workspace.HttpError(422, 'No se puede cambiar la organización de un usuario existente.');
     }
-    if (target) {
-      const targetTenantId = target.tenantId;
-      const nextRole = body.roleId !== undefined ? String(body.roleId) : target.roleId;
-      const nextActive = body.active !== undefined ? Boolean(body.active) : target.active;
-      const wasActiveSeller = target.roleId === 'vendedor' && target.active;
-      const willBeActiveSeller = nextRole === 'vendedor' && nextActive;
-      if (willBeActiveSeller && !wasActiveSeller) {
-        commerce.assertVendedorSeat(activeSellerCount(targetTenantId, targetId) + 1, targetTenantId);
-      }
-    }
     const user = auth.updateUser(targetId, body, req.user!);
     res.json({ user });
   });
@@ -1549,7 +1448,7 @@ a{color:var(--green)}
 
   router.get('/admin/tenants', canViewUsers, (req, res) => {
     const canSeeAll = req.user!.roleId === 'superadmin';
-    res.json({ tenants: visibleTenants(req), canCreate: canSeeAll });
+    res.json({ tenants: visibleTenants(req), canCreate: canSeeAll, suggestedLicense: tenants.getSuggestedLicense() });
   });
 
   router.post('/admin/tenants', (req, res, next) => {
@@ -1558,8 +1457,43 @@ a{color:var(--green)}
       return;
     }
     const tenant = tenants.createTenant((req.body ?? {}) as Record<string, unknown>);
-    auth.recordAudit(req.user!, 'tenant.create', `Organización creada: ${tenant.name} (${tenant.slug})`);
-    res.status(201).json({ tenant });
+    auth.recordAudit(
+      req.user!,
+      'tenant.create',
+      `Organización creada: ${tenant.name} (${tenant.slug}) · licencia ${tenant.maxUsers} usuario(s) · ${tenant.dailyCreditsPerUser} crédito(s) diarios por usuario`,
+    );
+    res.status(201).json({ tenant, suggestedLicense: tenants.getSuggestedLicense() });
+  });
+
+  router.patch('/admin/tenants/:id/license', (req, res, next) => {
+    if (req.user!.roleId !== 'superadmin') {
+      next(new workspace.HttpError(403, 'Solo un superadministrador puede ajustar la licencia de una organización.'));
+      return;
+    }
+    const tenantId = String(req.params.id);
+    const current = tenants.getTenant(tenantId);
+    if (!current) {
+      next(new workspace.HttpError(404, 'Organización (tenant) no encontrada.'));
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const activeUsers = auth.listUsers(tenantId).filter((user) => user.active).length;
+    if (body.maxUsers !== undefined && body.maxUsers !== null && String(body.maxUsers).trim() !== '') {
+      const nextMax = Number(body.maxUsers);
+      if (Number.isInteger(nextMax) && nextMax >= 1 && activeUsers > nextMax) {
+        throw new workspace.HttpError(
+          422,
+          `No puedes fijar la licencia en ${nextMax} usuario(s): la organización tiene ${activeUsers} usuario(s) activo(s). Desactiva cuentas primero.`,
+        );
+      }
+    }
+    const tenant = tenants.updateTenantLicense(tenantId, body);
+    auth.recordAudit(
+      req.user!,
+      'tenant.license_update',
+      `Licencia de ${tenant.name} actualizada: ${tenant.maxUsers} usuario(s) · ${tenant.dailyCreditsPerUser} crédito(s) diarios por usuario`,
+    );
+    res.json({ tenant });
   });
 
   router.get('/admin/roles', canViewRoles, (_req, res) => {
@@ -1753,15 +1687,13 @@ a{color:var(--green)}
         slug: tenant?.slug ?? tenantId,
       },
       credits: {
-        planName: wallet.plan.name,
-        planPriceUsd: wallet.plan.priceUsd,
-        included: wallet.credits.included,
-        bonus: wallet.credits.bonus,
-        used: wallet.credits.used,
-        remaining: wallet.credits.remaining,
-        dailyRevealLimit: wallet.limits.dailyRevealLimit,
-        dailyExportRows: wallet.limits.dailyExportRows,
+        licenseMaxUsers: wallet.license.maxUsers,
+        dailyCreditsPerUser: wallet.license.dailyCreditsPerUser,
+        usedToday: wallet.credits.usedToday,
+        remainingToday: wallet.credits.remainingToday,
+        revealsToday: wallet.credits.revealsToday,
         dailyCatalogRows: wallet.limits.dailyCatalogRows,
+        dailyExportRows: wallet.limits.dailyExportRows,
         todayReveals: wallet.today.reveals,
         todayExportRows: wallet.today.exportRows,
         todayCatalogRows: wallet.today.catalogRows,
@@ -1948,7 +1880,7 @@ a{color:var(--green)}
     res.json({ ok: true });
   });
 
-  const canViewAiUsage = auth.requireAnyPermission(['admin.integrations.view', 'admin.integrations.manage', 'admin.billing.view']);
+  const canViewAiUsage = auth.requireAnyPermission(['admin.integrations.view', 'admin.integrations.manage', 'admin.credits.view']);
 
   router.get('/admin/ai/usage', canViewAiUsage, (req, res) => {
     const tenantId = selectedTenantId(req);
@@ -2110,12 +2042,12 @@ a{color:var(--green)}
     res.json({ ok: true });
   });
 
-  /* ------------------ Administración de créditos ------------------ */
+  /* --------------- Administración de licencia y créditos ----------- */
 
-  const canViewBilling = auth.requirePermission('admin.billing.view');
-  const canManageBilling = auth.requirePermission('admin.billing.manage');
+  const canViewCredits = auth.requirePermission('admin.credits.view');
+  const canManageCredits = auth.requirePermission('admin.credits.manage');
 
-  function adminBillingUsers(tenantId: string) {
+  function adminCreditUsers(tenantId: string) {
     return auth.listUsers(tenantId).map((user) => ({
       id: user.id,
       name: user.name,
@@ -2126,225 +2058,37 @@ a{color:var(--green)}
     }));
   }
 
-  function applyCompanyCreditPatch(req: Request, tenantId: string): void {
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    if (body.planId !== undefined) {
-      const planId = String(body.planId);
-      commerce.setWalletPlan('company', undefined, planId, req.user!.name, req.user!.id, tenantId);
-      const plan = commerce.getPlan(planId);
-      auth.recordAudit(
-        req.user!,
-        'credits.plan',
-        `Plan de la droguería cambiado a ${plan?.name ?? planId} (${plan?.monthlyCredits ?? '—'} créditos/mes compartidos)`,
-      );
-    }
-    if (body.bonusDelta !== undefined) {
-      const delta = Number(body.bonusDelta);
-      commerce.grantBonusCredits(req.user!.id, req.user!.roleId, delta, req.user!.name, tenantId);
-      auth.recordAudit(
-        req.user!,
-        'credits.grant',
-        `Bolsa de la droguería: ${delta > 0 ? '+' : ''}${delta} crédito(s)`,
-      );
-    }
-    if (body.resetCycle) {
-      commerce.resetWalletUsage(req.user!.id, req.user!.roleId, req.user!.name, tenantId);
-      auth.recordAudit(req.user!, 'credits.reset', 'Ciclo y consumo de la bolsa de la droguería reiniciados');
-    }
+  function adminCreditsPayload(req: Request, tenantId: string) {
+    return {
+      ...commerce.getAdminCredits(adminCreditUsers(tenantId), tenantId),
+      tenantId,
+      tenant: tenants.getTenant(tenantId),
+      tenants: req.user!.roleId === 'superadmin' ? tenants.listTenants() : undefined,
+      suggestedLicense: tenants.getSuggestedLicense(),
+    };
   }
 
-  router.get('/admin/credits', canViewBilling, (req, res) => {
+  router.get('/admin/credits', canViewCredits, (req, res) => {
     const tenantId = selectedTenantId(req);
-    res.json({ ...commerce.getAdminCredits(adminBillingUsers(tenantId), tenantId), tenantId });
+    res.json(adminCreditsPayload(req, tenantId));
   });
 
-  // Operaciones sobre el plan y la bolsa compartida de la droguería.
-  router.patch('/admin/credits/company', canManageBilling, (req, res) => {
+  router.patch('/admin/credits/company', canManageCredits, (req, res) => {
     const tenantId = selectedTenantId(req, { allowBody: true });
-    applyCompanyCreditPatch(req, tenantId);
-    res.json({ ...commerce.getAdminCredits(adminBillingUsers(tenantId), tenantId), tenantId });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.resetDailyUsage || body.resetCycle) {
+      commerce.resetWalletUsage(req.user!.id, req.user!.roleId, req.user!.name, tenantId);
+      auth.recordAudit(req.user!, 'credits.reset', 'Consumo diario de créditos de la organización reiniciado');
+    }
+    res.json(adminCreditsPayload(req, tenantId));
   });
 
-  // Compatibilidad con el modelo anterior: cualquier ajuste impacta la bolsa
-  // compartida de la droguería, sin importar el usuario indicado en la ruta.
-  router.patch('/admin/credits/users/:id', canManageBilling, (req, res) => {
-    const tenantId = selectedTenantId(req, { allowBody: true });
-    const target = auth.listUsers(tenantId).find((user) => user.id === String(req.params.id));
-    if (!target) throw new workspace.HttpError(404, 'Usuario no encontrado.');
-    applyCompanyCreditPatch(req, tenantId);
-    res.json({ ...commerce.getAdminCredits(adminBillingUsers(tenantId), tenantId), tenantId });
-  });
-
-  router.patch('/admin/credits/costs', canManageBilling, (req, res) => {
+  router.patch('/admin/credits/costs', canManageCredits, (req, res) => {
     const tenantId = selectedTenantId(req, { allowBody: true });
     const costs = commerce.updateCosts((req.body ?? {}) as Record<string, unknown>, req.user!.name, tenantId);
-    auth.recordAudit(req.user!, 'credits.costs', `Tarifas de datos actualizadas`);
+    auth.recordAudit(req.user!, 'credits.costs', 'Tarifas de datos actualizadas');
     res.json({ costs });
   });
-
-  /* ------------------- Facturación de la organización -------------- */
-
-  router.get('/billing/summary', canViewBilling, (req, res) => {
-    const tenantId = selectedTenantId(req);
-    const summary = billing.getBillingSummary(tenantId);
-    const tenant = tenants.getTenant(tenantId);
-    res.json({
-      ...summary,
-      tenant,
-      tenants: req.user!.roleId === 'superadmin' ? tenants.listTenants() : undefined,
-      methods: billing.BILLING_METHODS,
-    });
-  });
-
-  router.post('/billing/change-plan', canManageBilling, (req, res) => {
-    const tenantId = selectedTenantId(req, { allowBody: true });
-    const result = billing.requestPlanChange(tenantId, req.body?.planId, { name: req.user!.name });
-    if (!result.reused) {
-      auth.recordAudit(
-        req.user!,
-        'billing.invoice_create',
-        `Factura ${result.invoice.number} creada: ${result.invoice.description} por USD ${result.invoice.amountUsd.toFixed(2)}`,
-      );
-      void webhooks.dispatchEvent(tenantId, 'invoice.created', { invoice: result.invoice });
-      notifyTenant(tenantId, 'admin.billing.view', {
-        title: 'Nueva factura disponible',
-        message: `${result.invoice.number}: ${result.invoice.description} · USD ${result.invoice.amountUsd.toFixed(2)}. Vence ${result.invoice.dueAt.slice(0, 10)}.`,
-        kind: 'info',
-        link: '/admin?tab=billing',
-      });
-    }
-    res.status(result.reused ? 200 : 201).json({ ...result, summary: billing.getBillingSummary(tenantId) });
-  });
-
-  router.post('/billing/invoices/:invoiceId/payments', canManageBilling, (req, res) => {
-    const tenantId = selectedTenantId(req, { allowBody: true });
-    const result = billing.reportPayment(
-      tenantId,
-      String(req.params.invoiceId),
-      (req.body ?? {}) as Record<string, unknown>,
-      { id: req.user!.id, name: req.user!.name },
-    );
-    const tenant = tenants.getTenant(tenantId);
-    auth.recordAudit(
-      req.user!,
-      'billing.payment_report',
-      `Pago reportado para factura ${result.invoice.number}: USD ${result.invoice.amountUsd.toFixed(2)} · ${result.payment.method} · ref ${result.payment.reference}`,
-    );
-    notifyPlatformSuperadmins({
-      title: 'Pago pendiente por revisar',
-      message: `${tenant?.name ?? tenantId} reportó pago de USD ${result.invoice.amountUsd.toFixed(2)} (${result.payment.method}, ref ${result.payment.reference}) para la factura ${result.invoice.number}.`,
-      kind: 'warning',
-      link: '/admin?tab=billing',
-    });
-    void webhooks.dispatchEvent(tenantId, 'payment.reported', { payment: result.payment, invoice: result.invoice });
-    res.status(201).json({ ...result, summary: billing.getBillingSummary(tenantId) });
-  });
-
-  router.post('/billing/invoices/:invoiceId/checkout-session', canManageBilling, ah(async (req, res) => {
-    const tenantId = selectedTenantId(req, { allowBody: true });
-    const invoiceRef = String(req.params.invoiceId);
-    const summary = billing.getBillingSummary(tenantId);
-    const invoice = summary.invoices.find((item) => item.id === invoiceRef || item.number === invoiceRef);
-    if (!invoice) throw new workspace.HttpError(404, 'Factura no encontrada.');
-    if (invoice.status !== 'open') throw new workspace.HttpError(409, 'La factura ya está pagada o anulada.');
-    const tenant = tenants.getTenant(tenantId);
-    const session = await stripe.createStripeCheckoutSession({
-      tenantId,
-      tenantName: tenant?.name ?? tenantId,
-      invoice,
-    });
-    auth.recordAudit(
-      req.user!,
-      'billing.stripe_checkout',
-      `Sesión de pago Stripe ${session.id} creada para factura ${invoice.number} (USD ${invoice.amountUsd.toFixed(2)})`,
-    );
-    res.json({ id: session.id, url: session.url, invoiceId: invoice.id });
-  }));
-
-  router.post('/billing/invoices/:invoiceId/void', canManageBilling, (req, res) => {
-    const tenantId = selectedTenantId(req, { allowBody: true });
-    const invoice = billing.voidInvoice(tenantId, String(req.params.invoiceId));
-    auth.recordAudit(req.user!, 'billing.invoice_void', `Factura ${invoice.number} anulada`);
-    res.json({ invoice, summary: billing.getBillingSummary(tenantId) });
-  });
-
-  router.patch('/billing/subscription', canManageBilling, (req, res) => {
-    const tenantId = selectedTenantId(req, { allowBody: true });
-    const autoRenew = Boolean(req.body?.autoRenew);
-    const subscription = billing.setAutoRenew(tenantId, autoRenew);
-    auth.recordAudit(
-      req.user!,
-      'billing.subscription',
-      autoRenew ? 'Renovación automática activada' : 'Renovación automática cancelada',
-    );
-    res.json({ subscription, summary: billing.getBillingSummary(tenantId) });
-  });
-
-  router.get('/admin/billing/payments', requirePlatformAdmin, (req, res) => {
-    const tenantFilter = firstString(req.query.tenantId)?.trim() || undefined;
-    const status = firstString(req.query.status)?.trim() || 'all';
-    const payments = billing.listPlatformPayments({ tenantId: tenantFilter, status }).map((payment) => ({
-      ...payment,
-      tenantName: tenants.getTenant(payment.tenantId)?.name ?? payment.tenantId,
-    }));
-    res.json({
-      payments,
-      tenants: tenants.listTenants(),
-      methods: billing.BILLING_METHODS,
-      pendingCount: payments.filter((payment) => payment.status === 'pending').length,
-    });
-  });
-
-  function notifyBillingPeople(tenantId: string, extraUserId: string, content: Parameters<typeof notifications.createNotifications>[1], kindLink = '/admin?tab=billing') {
-    const recipients = new Map<string, { tenantId: string; userId: string }>();
-    for (const user of auth.listUsers(tenantId)) {
-      if (!user.active) continue;
-      if (user.permissions.includes('admin.billing.view') || user.id === extraUserId) {
-        recipients.set(user.id, { tenantId: user.tenantId, userId: user.id });
-      }
-    }
-    if (extraUserId && !recipients.has(extraUserId)) {
-      const extra = auth.listUsers().find((user) => user.id === extraUserId);
-      if (extra) recipients.set(extra.id, { tenantId: extra.tenantId, userId: extra.id });
-    }
-    notifications.createNotifications([...recipients.values()], { ...content, link: content.link ?? kindLink });
-  }
-
-  router.post('/admin/billing/payments/:id/approve', requirePlatformAdmin, (req, res) => {
-    const note = String(req.body?.note ?? '').trim().slice(0, 300);
-    const result = billing.approvePayment(String(req.params.id), { name: req.user!.name }, note);
-    const tenant = tenants.getTenant(result.payment.tenantId);
-    auth.recordAudit(
-      req.user!,
-      'billing.payment_approve',
-      `Pago ${result.payment.id} aprobado · ${tenant?.name ?? result.payment.tenantId} · factura ${result.invoice.number} · USD ${result.invoice.amountUsd.toFixed(2)} · plan ${result.subscription.plan.name}`,
-    );
-    notifyBillingPeople(result.payment.tenantId, result.payment.reportedBy, {
-      title: 'Pago aprobado',
-      message: `Se aprobó tu pago de USD ${result.invoice.amountUsd.toFixed(2)} (factura ${result.invoice.number}). Plan activo: ${result.subscription.plan.name}.`,
-      kind: 'success',
-    });
-    void webhooks.dispatchEvent(result.payment.tenantId, 'payment.approved', {
-      payment: result.payment,
-      invoice: result.invoice,
-      subscription: result.subscription,
-    });
-    res.json(result);
-  });
-
-  router.post('/admin/billing/payments/:id/reject', requirePlatformAdmin, (req, res) => {
-    const note = String(req.body?.note ?? '').trim().slice(0, 300);
-    const payment = billing.rejectPayment(String(req.params.id), { name: req.user!.name }, note);
-    auth.recordAudit(req.user!, 'billing.payment_reject', `Pago ${payment.id} rechazado: ${note || 'sin nota'}`);
-    notifyBillingPeople(payment.tenantId, payment.reportedBy, {
-      title: 'Pago rechazado',
-      message: `El pago de la factura ${payment.invoiceNumber} fue rechazado.${note ? ` Motivo: ${note}` : ' Revisa los datos y reporta nuevamente.'}`,
-      kind: 'error',
-    });
-    void webhooks.dispatchEvent(payment.tenantId, 'payment.rejected', { payment });
-    res.json({ payment });
-  });
-
 
   /* ---------------------- Operación de campo ---------------------- */
 
@@ -3583,6 +3327,7 @@ a{color:var(--green)}
       accounts: erp.listOriginAccounts(tenantId),
       tenant: tenants.getTenant(tenantId),
       tenants: req.user!.roleId === 'superadmin' ? tenants.listTenants() : undefined,
+      suggestedLicense: tenants.getSuggestedLicense(),
       connectors: listConnectorDefs(),
       connections: erp.listConnections(tenantId),
     };

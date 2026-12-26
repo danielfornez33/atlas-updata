@@ -9,7 +9,12 @@ import { registerStore, saveRegistered } from './persistence.js';
 /* Multi-tenant: organizaciones (droguerías) clientes de la plataforma  */
 /* ------------------------------------------------------------------ */
 
-export interface Tenant {
+export interface TenantLicense {
+  maxUsers: number;
+  dailyCreditsPerUser: number;
+}
+
+export interface Tenant extends TenantLicense {
   id: string;
   name: string;
   slug: string;
@@ -23,7 +28,39 @@ interface TenantStore {
 }
 
 export const DEFAULT_TENANT_ID = 'tnt_default';
+
+/** Valores indicativos sugeridos por Updata al crear una organización. */
+export const SUGGESTED_LICENSE: TenantLicense = { maxUsers: 5, dailyCreditsPerUser: 50 };
+
+/** Valores de continuidad para organizaciones existentes sin licencia explícita. */
+export const DEFAULT_TENANT_LICENSE: TenantLicense = { maxUsers: 10, dailyCreditsPerUser: 80 };
+
 const TENANTS_FILE = path.join(DATA_DIR, 'tenants.json');
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  const rounded = Math.trunc(num);
+  if (rounded < min || rounded > max) return fallback;
+  return rounded;
+}
+
+function parseLicenseInt(value: unknown, fallback: number, min: number, max: number, label: string): number {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < min || num > max) {
+    throw new HttpError(422, `${label} debe ser un número entero entre ${min.toLocaleString('es-VE')} y ${max.toLocaleString('es-VE')}.`);
+  }
+  return num;
+}
+
+function parseMaxUsers(value: unknown, fallback: number): number {
+  return parseLicenseInt(value, fallback, 1, 500, 'La cantidad de usuarios de la licencia');
+}
+
+function parseDailyCredits(value: unknown, fallback: number): number {
+  return parseLicenseInt(value, fallback, 1, 10_000, 'El máximo de créditos diarios por usuario');
+}
 
 function defaultTenant(): Tenant {
   const now = new Date().toISOString();
@@ -32,6 +69,8 @@ function defaultTenant(): Tenant {
     name: 'Droguería Vitalclinic',
     slug: 'drogueria-vitalclinic',
     active: true,
+    maxUsers: DEFAULT_TENANT_LICENSE.maxUsers,
+    dailyCreditsPerUser: DEFAULT_TENANT_LICENSE.dailyCreditsPerUser,
     createdAt: now,
     updatedAt: now,
   };
@@ -39,14 +78,16 @@ function defaultTenant(): Tenant {
 
 function normalizeStore(input: unknown): TenantStore {
   const parsed = input && typeof input === 'object' ? (input as Partial<TenantStore>) : {};
-  const list = Array.isArray(parsed.tenants) ? parsed.tenants : [];
+  const list = Array.isArray(parsed.tenants) ? (parsed.tenants as Array<Partial<Tenant>>) : [];
   const normalized = list
     .filter((item) => item && typeof item.id === 'string' && item.id.trim())
     .map((item) => ({
-      id: item.id,
-      name: typeof item.name === 'string' && item.name.trim() ? item.name : item.id,
-      slug: typeof item.slug === 'string' && item.slug.trim() ? item.slug : item.id,
+      id: item.id as string,
+      name: typeof item.name === 'string' && item.name.trim() ? item.name : (item.id as string),
+      slug: typeof item.slug === 'string' && item.slug.trim() ? item.slug : (item.id as string),
       active: item.active !== false,
+      maxUsers: clampInt(item.maxUsers, DEFAULT_TENANT_LICENSE.maxUsers, 1, 500),
+      dailyCreditsPerUser: clampInt(item.dailyCreditsPerUser, DEFAULT_TENANT_LICENSE.dailyCreditsPerUser, 1, 10_000),
       createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
     }));
@@ -125,16 +166,58 @@ export function createTenant(input: Record<string, unknown>): Tenant {
   if (store.tenants.some((tenant) => tenant.slug === slug)) {
     throw new HttpError(409, 'Ya existe una organización con ese identificador (slug).');
   }
+  const maxUsers = parseMaxUsers(input.maxUsers, SUGGESTED_LICENSE.maxUsers);
+  const dailyCreditsPerUser = parseDailyCredits(input.dailyCreditsPerUser, SUGGESTED_LICENSE.dailyCreditsPerUser);
   const now = new Date().toISOString();
   const tenant: Tenant = {
     id: `tnt_${slug.replace(/-/g, '_')}_${crypto.randomBytes(3).toString('hex')}`,
     name,
     slug,
     active: true,
+    maxUsers,
+    dailyCreditsPerUser,
     createdAt: now,
     updatedAt: now,
   };
   store.tenants.push(tenant);
   persist();
   return tenant;
+}
+
+export function getSuggestedLicense(): TenantLicense {
+  return { ...SUGGESTED_LICENSE };
+}
+
+export function getTenantLicense(tenantId: string): TenantLicense {
+  const tenant = getTenant(tenantId);
+  return {
+    maxUsers: tenant?.maxUsers ?? DEFAULT_TENANT_LICENSE.maxUsers,
+    dailyCreditsPerUser: tenant?.dailyCreditsPerUser ?? DEFAULT_TENANT_LICENSE.dailyCreditsPerUser,
+  };
+}
+
+export function updateTenantLicense(id: string, input: Record<string, unknown>): Tenant {
+  const tenant = getTenant(id);
+  if (!tenant) throw new HttpError(404, 'Organización (tenant) no encontrada.');
+  const hasUsers = input.maxUsers !== undefined && input.maxUsers !== null && String(input.maxUsers).trim() !== '';
+  const hasCredits =
+    input.dailyCreditsPerUser !== undefined && input.dailyCreditsPerUser !== null && String(input.dailyCreditsPerUser).trim() !== '';
+  if (!hasUsers && !hasCredits) {
+    throw new HttpError(422, 'Indica la cantidad de usuarios o el máximo de créditos diarios por usuario.');
+  }
+  tenant.maxUsers = hasUsers ? parseMaxUsers(input.maxUsers, tenant.maxUsers) : tenant.maxUsers;
+  tenant.dailyCreditsPerUser = hasCredits ? parseDailyCredits(input.dailyCreditsPerUser, tenant.dailyCreditsPerUser) : tenant.dailyCreditsPerUser;
+  tenant.updatedAt = new Date().toISOString();
+  persist();
+  return tenant;
+}
+
+export function assertUserLimit(tenantId: string, activeUsersAfter: number): void {
+  const tenant = requireTenant(tenantId);
+  if (activeUsersAfter > tenant.maxUsers) {
+    throw new HttpError(
+      422,
+      `La licencia de «${tenant.name}» permite hasta ${tenant.maxUsers} usuario(s) activo(s). Ajusta la licencia desde Administración antes de agregar o activar más usuarios.`,
+    );
+  }
 }

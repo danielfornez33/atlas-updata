@@ -1787,7 +1787,11 @@ a{color:var(--green)}
 
   const canUseAi = auth.requirePermission('dashboard.view');
 
-  async function buildAiContext(req: Request, rawQuestion?: unknown): Promise<{ context: ai.AiChatContext; canSeeErp: boolean }> {
+  async function buildAiContext(
+    req: Request,
+    rawQuestion?: unknown,
+    rawHistory?: unknown,
+  ): Promise<{ context: ai.AiChatContext; canSeeErp: boolean }> {
     const question = typeof rawQuestion === 'string' ? rawQuestion : '';
     const user = req.user!;
     const tenantId = user.tenantId;
@@ -1796,9 +1800,29 @@ a{color:var(--green)}
     const wallet = commerce.getWalletSummary(user.id, user.roleId, tenantId);
     const ratesPayload = await rates.getBcvRates(false).catch(() => null);
     const canSeeErp = auth.hasAnyPermission(user, ['crm.view_all']);
-    const detectedLocations = question.trim()
+    const historyItems = Array.isArray(rawHistory)
+      ? (rawHistory as Array<Record<string, unknown>>)
+      : [];
+    const lastUserQuestion =
+      [...historyItems]
+        .reverse()
+        .find((item) => item?.role === 'user' && typeof item.content === 'string')
+        ?.content?.toString()
+        .trim()
+        .slice(0, 300) ?? '';
+    const isFollowUp =
+      /^(y\b|que tal|y cuanto|y en|y cuales|y quien|y como)/.test(question.trim().toLowerCase()) ||
+      question.trim().split(/\s+/).filter(Boolean).length <= 4;
+    const contextQuestion = isFollowUp && lastUserQuestion ? `${question} ${lastUserQuestion}` : question;
+    const currentLocations = question.trim()
       ? await detectCatalogLocations(question, 2).catch(() => [])
       : [];
+    const detectedLocations =
+      currentLocations.length > 0
+        ? currentLocations
+        : isFollowUp && contextQuestion !== question
+          ? await detectCatalogLocations(contextQuestion, 2).catch(() => [])
+          : [];
     const marketSummary = await getCatalogMarketSummary().catch(() => ({
       totalEntities: 0,
       pharmacyEntities: 0,
@@ -1975,7 +1999,7 @@ a{color:var(--green)}
       const normalize = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
       const tokens = [
         ...new Set(
-          normalize(question)
+          normalize(contextQuestion)
             .split(/[^a-z0-9]+/)
             .filter((token) => (token.length >= 4 || /^\d{3,}$/.test(token)) && !stopWords.has(token)),
         ),
@@ -2154,6 +2178,21 @@ a{color:var(--green)}
                 a.nombre.localeCompare(b.nombre, 'es'),
             )
             .slice(0, 5);
+          const accountCodes = new Set(accounts.map((account) => account.codigo));
+          const productMap = new Map<string, { sku: string; producto: string; unidades: number; ingresosUsd: number }>();
+          for (const order of validOrders) {
+            if (!accountCodes.has(order.codigo_cliente)) continue;
+            for (const line of order.lineas) {
+              const entry =
+                productMap.get(line.sku) ?? { sku: line.sku, producto: line.producto, unidades: 0, ingresosUsd: 0 };
+              entry.unidades += line.cantidad;
+              entry.ingresosUsd = round2(entry.ingresosUsd + line.total_usd);
+              productMap.set(line.sku, entry);
+            }
+          }
+          const topProductos = [...productMap.values()]
+            .sort((a, b) => b.unidades - a.unidades || b.ingresosUsd - a.ingresosUsd)
+            .slice(0, 5);
           return {
             label: location.label,
             estado: location.estado,
@@ -2164,6 +2203,7 @@ a{color:var(--green)}
             unidadesPeriodo: rows.reduce((sum, row) => sum + row.unidadesPeriodo, 0),
             ventasPeriodoUsd: round2(rows.reduce((sum, row) => sum + row.ventasPeriodoUsd, 0)),
             topClientes,
+            topProductos,
           };
         });
       }
@@ -2197,7 +2237,7 @@ a{color:var(--green)}
     canUseAi,
     rateLimit('ai-chat', 20, 600, 'consultas al asistente IA'),
     ah(async (req, res) => {
-      const { context, canSeeErp } = await buildAiContext(req, req.body?.question);
+      const { context, canSeeErp } = await buildAiContext(req, req.body?.question, req.body?.history);
       const result = await ai.chatWithAi({
         tenantId: req.user!.tenantId,
         userId: req.user!.id,

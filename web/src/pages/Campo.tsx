@@ -33,6 +33,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   Users,
   Wallet,
   Wifi,
@@ -44,7 +45,7 @@ import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { useCredits } from '../context/CreditsContext';
 import { cn, errorMessage, fmtInt, fmtShortDateTime, timeAgo } from '../lib/format';
-import { useFieldEngine, type FieldEngine, type PendingItem } from '../lib/fieldOffline';
+import { newLocalId, useFieldEngine, type FieldEngine, type PendingItem } from '../lib/fieldOffline';
 import { costMultiplierFor, fieldCostFor } from '../lib/credits';
 import {
   caracasToday,
@@ -64,9 +65,12 @@ import {
   zoneOfClient,
 } from '../lib/fieldUi';
 import type { CostTable, FieldClient, FieldProspect, FieldRoute } from '../lib/types';
+import { parseCsvRecords } from '../lib/csv';
 import { EmptyState, ErrorBlock, LoadingBlock, Panel, Spinner } from '../components/ui';
+import { RouteMap } from '../components/field/RouteMap';
 import {
   CreditModal,
+  InventoryCreateModal,
   InventoryEditModal,
   PaymentModal,
   ProspectModal,
@@ -95,6 +99,7 @@ const KIND_LABEL: Record<PendingItem['kind'], string> = {
   prospect: 'Prospecto',
   visit: 'Visita',
   payment: 'Cobro',
+  order: 'Documento local',
 };
 
 function pendingItemLabel(item: PendingItem): string {
@@ -107,6 +112,7 @@ function pendingItemLabel(item: PendingItem): string {
   }
   if (item.kind === 'prospect') return `Prospecto «${String(payload.name ?? payload.id ?? '')}»`;
   if (item.kind === 'visit') return `Visita a ${String(payload.clientName ?? payload.id ?? '')}`;
+  if (item.kind === 'order') return `Documento local de ${String(payload.clientName ?? payload.id ?? '')}`;
   return `Cobro a ${String(payload.clientName ?? payload.id ?? '')}`;
 }
 
@@ -621,7 +627,7 @@ function RuteroTab({
             title={`Sin rutero planificado para ${fmtDayLabel(selectedDate)}`}
             description={
               canManage
-                ? 'Planifica la ruta automáticamente por antigüedad de visita y zona, o selecciona manualmente los clientes de tu cartera. También puedes planificar sin conexión.'
+                ? 'Planifica la ruta automáticamente por prioridad comercial (cartera vencida, oportunidades abiertas, días sin visita) y cercanía GPS, o selecciona manualmente los clientes de tu cartera. También puedes planificar sin conexión.'
                 : 'No hay rutas planificadas para esta fecha. Pide a tu supervisor que planifique tu rutero.'
             }
             action={
@@ -689,6 +695,12 @@ function RuteroTab({
                     </div>
                   </div>
                 </header>
+
+                {stops.length > 0 && (
+                  <div className="border-b border-line p-3">
+                    <RouteMap route={route} clients={data.clients} />
+                  </div>
+                )}
 
                 <ol className="divide-y divide-line/70">
                   {stops.map((stop, index) => {
@@ -1202,12 +1214,52 @@ function ProspectosTab({
   onVisit: (prospect: FieldProspect) => void;
   onNew: () => void;
 }) {
+  const { toast } = useApp();
   const [search, setSearch] = useState('');
+  const [importing, setImporting] = useState(false);
   const [failedPhotos, setFailedPhotos] = useState<Record<string, boolean>>({});
   const pendingIds = useMemo(
     () => new Set(engine.pending.filter((item) => item.kind === 'prospect').map((item) => String(item.payload.id ?? ''))),
     [engine.pending],
   );
+  const importProspectsCsv = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setImporting(true);
+    try {
+      const records = parseCsvRecords(await file.text());
+      if (!records.length) throw new Error('El archivo no contiene filas de prospectos.');
+      const items = records
+        .map((row) => ({
+          name: row.nombre || row.name || row.razon_social || row.prospecto || '',
+          rif: row.rif || row.documento || '',
+          phone: row.telefono || row.phone || row.celular || '',
+          address: row.direccion || row.address || '',
+          zone: row.zona || row.zone || row.ciudad || '',
+          lat: Number((row.lat || row.latitud || '').replace(',', '.')) || null,
+          lng: Number((row.lng || row.lon || row.longitud || '').replace(',', '.')) || null,
+          notes: row.notas || row.notes || '',
+          id: newLocalId('prsp'),
+        }))
+        .filter((item) => item.name.trim().length >= 2);
+      if (!items.length) throw new Error('Ninguna fila tiene una columna de nombre válida (nombre/name).');
+      const response = await api.post<{ imported: number; errors: Array<{ row: number; error: string }> }>(
+        '/field/prospects/import',
+        { items },
+      );
+      toast(
+        `${response.imported} prospecto(s) importado(s)${response.errors.length ? ` · ${response.errors.length} error(es)` : ''}.`,
+        response.errors.length ? 'warning' : 'success',
+      );
+      await engine.refresh();
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const prospects = data.prospects
     .slice()
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -1228,9 +1280,15 @@ function ProspectosTab({
         bodyClassName="space-y-3"
         actions={
           canManage ? (
-            <button type="button" className="btn btn-sm btn-primary" onClick={onNew}>
-              <Camera className="h-3.5 w-3.5" /> Nuevo prospecto
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <label className={cn('btn btn-xs btn-ghost', (importing || !engine.online) && 'pointer-events-none opacity-50')} title="Importar prospectos desde CSV">
+                {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />} Importar CSV
+                <input type="file" accept=".csv,text/csv" className="hidden" disabled={importing || !engine.online} onChange={(event) => void importProspectsCsv(event)} />
+              </label>
+              <button type="button" className="btn btn-sm btn-primary" onClick={onNew}>
+                <Camera className="h-3.5 w-3.5" /> Nuevo prospecto
+              </button>
+            </div>
           ) : null
         }
       >
@@ -1645,7 +1703,47 @@ function InventarioTab({
   canSupervise: boolean;
   onEdit: (sku: string) => void;
 }) {
+  const { toast } = useApp();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
   const inventory = data.inventory;
+
+  const importInventoryCsv = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setImporting(true);
+    try {
+      const records = parseCsvRecords(await file.text());
+      if (!records.length) throw new Error('El archivo no contiene filas de productos.');
+      const items = records
+        .map((row) => ({
+          sku: (row.sku || row.codigo || row.cod || '').toUpperCase(),
+          name: row.nombre || row.name || row.producto || '',
+          category: row.categoria || row.category || 'General',
+          unit: row.unidad || row.presentacion || row.unit || 'unidad',
+          barcode: row.codigo_barras || row.barcode || '',
+          stock: Number(row.stock || row.existencia || 0) || 0,
+          reserved: Number(row.reservado || row.reserved || 0) || 0,
+          priceUsd: Number((row.precio_usd || row.precio || row.price || row.price_usd || '0').replace(',', '.')) || 0,
+        }))
+        .filter((item) => item.sku && item.name.trim().length >= 2);
+      if (!items.length) throw new Error('Cada fila necesita sku y nombre/name.');
+      const response = await api.post<{ imported: number; updated: number; errors: Array<{ row: number; error: string }> }>(
+        '/field/inventory/import',
+        { items },
+      );
+      toast(
+        `Productos: ${response.imported} nuevo(s), ${response.updated} actualizado(s)${response.errors.length ? ` · ${response.errors.length} error(es)` : ''}.`,
+        response.errors.length ? 'warning' : 'success',
+      );
+      await engine.refresh();
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setImporting(false);
+    }
+  };
   const lowStock = inventory.filter((item) => item.lowStock);
   const availableUnits = inventory.reduce((sum, item) => sum + item.available, 0);
   const reservedUnits = inventory.reduce((sum, item) => sum + item.reserved, 0);
@@ -1678,9 +1776,25 @@ function InventarioTab({
         icon={Package}
         bodyClassName="space-y-3"
         actions={
-          <span className="text-[10.5px] text-mist-500">
-            {engine.online ? 'Se actualiza al sincronizar con el servidor' : 'Copia offline · se actualiza al recuperar señal'}
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="hidden text-[10.5px] text-mist-500 sm:inline">
+              {engine.online ? 'Catálogo local de la organización' : 'Copia offline · se actualiza al recuperar señal'}
+            </span>
+            {canSupervise && (
+              <>
+                <label
+                  className={cn('btn btn-xs btn-ghost', (importing || !engine.online) && 'pointer-events-none opacity-50')}
+                  title="Importar productos desde CSV (sku, nombre, categoria, unidad, stock, precio_usd)"
+                >
+                  {importing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />} Importar CSV
+                  <input type="file" accept=".csv,text/csv" className="hidden" disabled={importing || !engine.online} onChange={(event) => void importInventoryCsv(event)} />
+                </label>
+                <button type="button" className="btn btn-xs btn-primary" onClick={() => setCreateOpen(true)} disabled={!engine.online}>
+                  <Plus className="h-3 w-3" /> Nuevo producto
+                </button>
+              </>
+            )}
+          </div>
         }
       >
         {inventory.length === 0 ? (
@@ -1714,7 +1828,10 @@ function InventarioTab({
                     <tbody>
                       {items.map((item) => (
                         <tr key={item.sku} className="border-b border-line/60 last:border-0">
-                          <td className="nums whitespace-nowrap px-3 py-2.5 text-[11px] font-medium text-mist-300">{item.sku}</td>
+                          <td className="nums whitespace-nowrap px-3 py-2.5 text-[11px] font-medium text-mist-300">
+                            {item.sku}
+                            {item.barcode && <span className="block text-[9.5px] font-normal text-mist-500">{item.barcode}</span>}
+                          </td>
                           <td className="px-2 py-2.5">
                             <span className="block font-medium text-mist-100">{item.name}</span>
                             <span className="block text-[10px] text-mist-500">por {item.updatedBy}</span>
@@ -1755,6 +1872,7 @@ function InventarioTab({
           })
         )}
       </Panel>
+      {createOpen && <InventoryCreateModal engine={engine} onClose={() => setCreateOpen(false)} />}
     </div>
   );
 }

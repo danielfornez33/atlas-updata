@@ -11,6 +11,7 @@ import {
   ListChecks,
   Route,
   ShieldAlert,
+  ShoppingCart,
   Plug,
   SlidersHorizontal,
   Stethoscope,
@@ -19,7 +20,7 @@ import {
   Waypoints,
   type LucideIcon,
 } from 'lucide-react';
-import type { RuleType, Severity, Stage } from './types';
+import type { RuleType, Severity, Stage, TenantFeatures } from './types';
 
 export interface NavItem {
   to: string;
@@ -30,6 +31,7 @@ export interface NavItem {
   /** Permisos que habilitan la vista (basta con uno de ellos). */
   permission?: string[];
   badgeKey?: 'watchlist' | 'alerts' | 'lists' | 'crm';
+  feature?: keyof TenantFeatures;
 }
 
 export interface NavGroup {
@@ -147,6 +149,15 @@ export const NAV_GROUPS: NavGroup[] = [
         description: 'Operación offline: rutero, cartera, check-in/out con geocerca, prospectos, cobranza multimoneda, crédito e inventario',
         keywords: 'campo ruta rutero visitas offline cartera prospectos geocerca cobranza credito inventario vendedor calle',
         permission: ['field.view', 'field.manage', 'field.supervise'],
+      },
+      {
+        to: '/pedidos',
+        label: 'Pedidos y cotizaciones',
+        icon: ShoppingCart,
+        description: 'Documentos locales de apoyo comercial, con PDF y WhatsApp',
+        keywords: 'pedidos cotizaciones carrito documentos pdf whatsapp ventas local',
+        permission: ['field.view', 'field.manage', 'crm.view', 'crm.manage'],
+        feature: 'cartEnabled',
       },
       {
         to: '/alertas',

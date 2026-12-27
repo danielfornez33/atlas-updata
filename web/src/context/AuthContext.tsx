@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
-import type { AuthUser } from '../lib/types';
+import type { AuthUser, TenantFeatures } from '../lib/types';
 
 export type LoginOutcome =
   | { requiresTwoFactor: false; user: AuthUser }
@@ -8,6 +8,7 @@ export type LoginOutcome =
 
 interface AuthContextValue {
   user: AuthUser | null;
+  features: TenantFeatures;
   loading: boolean;
   login: (email: string, password: string) => Promise<LoginOutcome>;
   verifyTwoFactor: (challengeToken: string, code: string, recoveryCode?: string) => Promise<AuthUser>;
@@ -21,14 +22,17 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [features, setFeatures] = useState<TenantFeatures>({ cartEnabled: false });
   const [loading, setLoading] = useState(true);
 
   const refresh = useCallback(async () => {
     try {
-      const res = await api.get<{ user: AuthUser | null }>('/auth/me');
+      const res = await api.get<{ user: AuthUser | null; features?: TenantFeatures | null }>('/auth/me');
       setUser(res.user);
+      setFeatures(res.features ?? { cartEnabled: false });
     } catch {
       setUser(null);
+      setFeatures({ cartEnabled: false });
     } finally {
       setLoading(false);
     }
@@ -43,7 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (email: string, password: string): Promise<LoginOutcome> => {
     const res = await api.post<
-      | { user: AuthUser; requiresTwoFactor?: false }
+      | { user: AuthUser; features?: TenantFeatures; requiresTwoFactor?: false }
       | { requiresTwoFactor: true; challengeToken: string; name: string; email: string }
     >('/auth/login', { email, password });
     if (res.requiresTwoFactor) {
@@ -55,12 +59,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       };
     }
     setUser(res.user);
+    setFeatures(res.features ?? { cartEnabled: false });
     return { requiresTwoFactor: false, user: res.user };
   }, []);
 
   const verifyTwoFactor = useCallback(async (challengeToken: string, code: string, recoveryCode?: string) => {
-    const res = await api.post<{ user: AuthUser }>('/auth/2fa/verify', { challengeToken, code, recoveryCode });
+    const res = await api.post<{ user: AuthUser; features?: TenantFeatures }>('/auth/2fa/verify', { challengeToken, code, recoveryCode });
     setUser(res.user);
+    setFeatures(res.features ?? { cartEnabled: false });
     return res.user;
   }, []);
 
@@ -71,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // la sesión local se limpia igualmente
     } finally {
       setUser(null);
+      setFeatures({ cartEnabled: false });
     }
   }, []);
 
@@ -91,8 +98,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo<AuthContextValue>(
-    () => ({ user, loading, login, verifyTwoFactor, logout, changePassword, refresh, can }),
-    [user, loading, login, verifyTwoFactor, logout, changePassword, refresh, can],
+    () => ({ user, features, loading, login, verifyTwoFactor, logout, changePassword, refresh, can }),
+    [user, features, loading, login, verifyTwoFactor, logout, changePassword, refresh, can],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

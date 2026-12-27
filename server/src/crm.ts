@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './catalog.js';
 import { HttpError } from './workspace.js';
-import { currentTenantId } from './tenantContext.js';
+import { currentTenantId, runWithTenant } from './tenantContext.js';
 import { registerStore, saveRegistered } from './persistence.js';
 
 /* ------------------------------------------------------------------ */
@@ -87,6 +87,8 @@ export interface Activity {
   status: ActivityStatus;
   completedAt: string | null;
   outcome: string;
+  source?: 'crm' | 'field' | 'order' | 'system';
+  sourceId?: string | null;
   createdAt: string;
   updatedAt: string;
   createdBy: string;
@@ -434,6 +436,10 @@ export function createActivity(input: Record<string, unknown>, actor: CrmActor, 
     status,
     completedAt: status === 'completada' ? now : null,
     outcome: cleanText(input.outcome, 2000),
+    source: ['crm', 'field', 'order', 'system'].includes(String(input.source ?? ''))
+      ? (String(input.source) as Activity['source'])
+      : 'crm',
+    sourceId: cleanText(input.sourceId, 80) || null,
     createdAt: now,
     updatedAt: now,
     createdBy: actor.id,
@@ -505,6 +511,65 @@ export function deleteActivity(id: string, actor: CrmActor): void {
   assertActivityAccess(activity, actor);
   store.activities = store.activities.filter((item) => item.id !== id);
   persist();
+}
+
+/* ------------------------------------------------------------------ */
+/* Integración Campo → CRM: una visita genera actividad completada      */
+/* ------------------------------------------------------------------ */
+
+export function recordFieldVisitActivity(
+  visit: {
+    id: string;
+    cod_entidad: string | null;
+    clientName: string;
+    sellerId: string;
+    sellerName: string;
+    checkin: { at: string };
+    outcome: 'efectiva' | 'sin_gestion';
+    reasonLabel: string;
+    notes?: string;
+    nextStep?: string;
+    geofenceAlert?: boolean;
+  },
+  tenantId?: string,
+): Activity | null {
+  if (!visit.cod_entidad) return null;
+  const execute = (): Activity | null => {
+    const existing = store.activities.find(
+      (activity) => activity.source === 'field' && activity.sourceId === visit.id,
+    );
+    if (existing) return existing;
+    const now = new Date().toISOString();
+    const parts = [
+      visit.reasonLabel ? `Resultado: ${visit.reasonLabel}` : '',
+      visit.notes ? `Notas: ${visit.notes}` : '',
+      visit.nextStep ? `Próximo paso: ${visit.nextStep}` : '',
+      visit.geofenceAlert ? 'Alerta: check-in fuera de la geocerca configurada.' : '',
+    ].filter(Boolean);
+    const activity: Activity = {
+      id: newId('act'),
+      dealId: null,
+      cod_entidad: visit.cod_entidad as string,
+      ownerId: visit.sellerId,
+      ownerName: visit.sellerName,
+      type: 'visita',
+      title: `Visita de campo · ${visit.clientName}`.slice(0, 160),
+      notes: parts.join(' · ').slice(0, 2000),
+      dueAt: visit.checkin.at,
+      status: 'completada',
+      completedAt: visit.checkin.at,
+      outcome: visit.outcome === 'efectiva' ? 'Visita efectiva' : 'Visita sin gestión',
+      source: 'field',
+      sourceId: visit.id,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: visit.sellerId,
+    };
+    store.activities.push(activity);
+    persist();
+    return activity;
+  };
+  return tenantId ? runWithTenant(tenantId, execute) : execute();
 }
 
 /* ------------------------------------------------------------------ */

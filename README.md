@@ -24,8 +24,10 @@ scoring, riesgo de cartera, alertas y trazabilidad de envíos), todo sobre una i
 | **Oportunidades** | `/oportunidades` | Prospección por zona, share of wallet y oportunidades de venta cruzada. |
 | **Radar de riesgo** | `/riesgo` | Resiliencia de suministro (HHI), nodos críticos, concentración por estado, riesgo de fuga y caídas de producto. |
 | **Comparador** | `/comparador` | Hasta 4 empresas lado a lado: scoring, ranking frente a pares, componentes, tendencia y señales. |
-| **CRM de ventas** | `/crm` (alias `/listas`) | CRM completo para fuerza de ventas en campo: pipeline Kanban, agenda de visitas, actividades, rendimiento, listas de prospección y contacto premium con créditos. |
-| **Ruta de campo** | `/campo` | Módulo offline-first para vendedores B2B de calle en Venezuela: cartera y rutero en el dispositivo, prospectos con foto, check-in/out con geocerca, evidencia, cobranza multimoneda, crédito e inventario en tiempo real y tablero de supervisión. |
+| **Mi día** | `/mi-dia` | Panel personal del vendedor: agenda, prioridades, ruta de hoy, clientes en riesgo, meta/comisión, cobranza y accesos rápidos. Funciona con última copia local si se pierde señal. |
+| **CRM de ventas** | `/crm` (alias `/listas`) | CRM completo para fuerza de ventas en campo: pipeline Kanban, agenda de visitas, actividades, rendimiento, **metas y comisiones**, **historial 360 unificado**, listas de prospección y contacto premium con créditos. |
+| **Ruta de campo** | `/campo` | Módulo offline-first para vendedores B2B de calle en Venezuela: cartera y rutero priorizado con mapa/ETA, prospectos con foto, check-in/out con geocerca, evidencia (fotos con sello, firma, voz), cobranza multimoneda, crédito, inventario local, importación CSV y tablero de supervisión con comentarios. |
+| **Pedidos y cotizaciones** | `/pedidos` | **Módulo opcional por organización** (apagado por defecto). Carrito local de cotizaciones y pedidos con catálogo local, escáner de códigos, firma, PDF imprimible, WhatsApp y cola offline cifrada. No escribe en el ERP ni lo reemplaza. |
 | **Visitadores médicos** | `/visitadores` | Ranking de todos los visitadores médicos del catálogo por actividad como destino (12 meses) y detalle de su relación comercial con droguerías, distribuidores, laboratorios y otros. |
 | **Inteligencia de farmacias** | `/drogueria` | Vista para droguerías: farmacias objetivo priorizadas, share of wallet, oportunidades de venta cruzada y clientes en riesgo, cruzando analítica de mercado con la cartera del ERP. |
 | **Tablero gerencial** | `/gerencia` | KPIs de dirección: ventas, cobranza, cartera y aging, farmacias activas, inventario y vencimientos, alertas accionables y aporte de campo/CRM. Se alimenta del snapshot normalizado del ERP. |
@@ -368,6 +370,19 @@ La pestaña **Supervisión** (permiso `field.supervise`) ofrece filtros por rang
 
 > **Nota de despliegue**: WebCrypto, geolocalización y service workers requieren contexto seguro (`https://` o
 > `http://localhost`). En producción sirve la aplicación por HTTPS para habilitar el cifrado local y la instalación PWA.
+
+## Kit comercial opcional y herramientas para la fuerza de ventas
+
+Updata sigue siendo una plataforma de inteligencia y apoyo comercial: **no reemplaza el ERP del cliente ni escribe en él**.
+Los módulos locales funcionan aunque la organización no tenga un ERP conectado.
+
+- **Carrito opcional por organización**: el superadministrador activa o desactiva «Carrito de pedidos y cotizaciones» desde Administración → Licencias y créditos. Si está apagado, el módulo no aparece en menús, rutas, timeline, metas ni asistente; sus endpoints responden 404 y no se muestra ningún aviso o espacio reservado.
+- **Documentos locales** (`/pedidos`): cotizaciones y pedidos con líneas, descuento, totales, datos del cliente (catálogo local o cliente manual), catálogo local de inventario, escáner de código de barras/RIF con `BarcodeDetector`, firma táctil, PDF imprimible, compartir por WhatsApp, estados (borrador, enviada, confirmada, cumplida, cancelada), cola offline cifrada y sincronización idempotente.
+- **Metas y comisiones** (CRM → Metas): metas mensuales por vendedor, comisión porcentual, bono por cumplimiento y ranking. La base local usa pedidos locales confirmados cuando existen; si no, oportunidades ganadas del CRM. Es una estimación comercial, no nómina.
+- **Historial 360 unificado**: el detalle de oportunidad y la ficha de empresa muestran una línea de tiempo combinada con oportunidades, actividades CRM, visitas de campo (una visita crea automáticamente una actividad completada en CRM), cobros de campo, documentos locales y, si existe ERP conectado, pedidos/facturas/cobros del ERP en modo solo lectura.
+- **Ruteo inteligente y mapa**: la ruta automática prioriza cartera vencida/excedida, oportunidades abiertas y días sin visita, y ordena las paradas por cercanía GPS; el rutero muestra mapa SVG, ETA acumulado, distancia y clientes cercanos a la ruta.
+- **Productividad móvil**: dictado por voz (Web Speech API cuando está disponible), fotos con sello de cliente/fecha, firma del cliente adjunta como evidencia, notas de voz de hasta 30 s, importación CSV de prospectos y catálogo local, plantillas de WhatsApp en CRM, descarga `.ics` de actividades y PDF local de documentos.
+- **Notificaciones y coaching**: alertas por geocerca de visitas, comentarios de supervisión notificados al vendedor, cambios de estado de documentos locales notificados al vendedor, recordatorios diarios de agenda/atrasos por el programador y campana/push existente. El vendedor recibe un contexto propio en el asistente IA (agenda, cartera en riesgo, ruta, meta y cobranza propia) sin exponer cifras globales.
 
 ## Inteligencia de farmacias y tablero gerencial (droguerías)
 

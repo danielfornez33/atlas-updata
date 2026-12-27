@@ -29,16 +29,16 @@ export function Sidebar({
   onToggleCollapse: () => void;
 }) {
   const { workspace, crmSummary, bcvRates, bcvRatesLoading, bcvRatesError, refreshBcvRates, toast } = useApp();
-  const { can } = useAuth();
+  const { can, features } = useAuth();
   const location = useLocation();
 
   const canCrm = can(['crm.view', 'crm.manage']);
   const canManageCrm = can('crm.manage');
-  const isMiDia = location.pathname === '/crm' && new URLSearchParams(location.search).get('tab') === 'agenda';
+  const isMiDia = location.pathname === '/mi-dia';
 
   const visibleGroups = NAV_GROUPS.map((group) => ({
     ...group,
-    items: group.items.filter((item) => can(item.permission)),
+    items: group.items.filter((item) => can(item.permission) && (!item.feature || features[item.feature])),
   })).filter((group) => group.items.length > 0);
 
   const badgeFor = (key?: 'watchlist' | 'alerts' | 'lists' | 'crm'): number => {
@@ -109,7 +109,7 @@ export function Sidebar({
       {canCrm && (
         <div className={cn('px-2.5 pb-2 pt-1', collapsed && 'lg:px-2')}>
           <Link
-            to="/crm?tab=agenda"
+            to="/mi-dia"
             onClick={onClose}
             title={miDiaTitle}
             aria-current={isMiDia ? 'page' : undefined}

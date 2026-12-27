@@ -210,7 +210,7 @@ export function newLocalId(prefix: string): string {
 /* Cola cifrada y sincronización                                        */
 /* ------------------------------------------------------------------ */
 
-export type FieldQueueKind = 'route' | 'photo' | 'prospect' | 'visit' | 'payment';
+export type FieldQueueKind = 'route' | 'photo' | 'prospect' | 'visit' | 'payment' | 'order';
 
 export interface PendingItem {
   queueId: string;
@@ -228,12 +228,13 @@ interface SealedQueuePayload {
   lastError?: string | null;
 }
 
-const KIND_BODY_KEY: Record<FieldQueueKind, 'routes' | 'photos' | 'prospects' | 'visits' | 'payments'> = {
+const KIND_BODY_KEY: Record<FieldQueueKind, 'routes' | 'photos' | 'prospects' | 'visits' | 'payments' | 'orders'> = {
   route: 'routes',
   photo: 'photos',
   prospect: 'prospects',
   visit: 'visits',
   payment: 'payments',
+  order: 'orders',
 };
 
 const KIND_LIMITS: Record<FieldQueueKind, number> = {
@@ -242,6 +243,7 @@ const KIND_LIMITS: Record<FieldQueueKind, number> = {
   prospect: 12,
   visit: 12,
   payment: 12,
+  order: 8,
 };
 
 async function decodeQueue(): Promise<PendingItem[]> {
@@ -350,6 +352,7 @@ function mergePending(base: FieldBootstrap, pending: PendingItem[]): FieldBootst
         ? (payload.payment as Record<string, unknown>)
         : null;
     const photos = Array.isArray(payload.photos) ? (payload.photos as unknown[]).map(String) : [];
+    const signatureId = payload.signatureId ? String(payload.signatureId) : null;
     const paymentId = rawPayment ? String(rawPayment.id ?? '') : null;
     const visit: FieldVisit = {
       id: String(payload.id),
@@ -369,6 +372,7 @@ function mergePending(base: FieldBootstrap, pending: PendingItem[]): FieldBootst
       nextStep: String(payload.nextStep ?? ''),
       photos,
       voiceNoteId: payload.voiceNoteId ? String(payload.voiceNoteId) : null,
+      signatureId,
       paymentId,
       durationSec: typeof payload.durationSec === 'number' ? payload.durationSec : null,
       geofenceRadiusM: Number(payload.geofenceRadiusM ?? base.settings.geofenceRadiusM),
@@ -587,8 +591,8 @@ export function useFieldEngine({ enabled }: UseFieldEngineOptions) {
     setSyncing(true);
     try {
       const batch: PendingItem[] = [];
-      const counts: Record<FieldQueueKind, number> = { route: 0, photo: 0, prospect: 0, visit: 0, payment: 0 };
-      for (const kind of ['route', 'photo', 'prospect', 'visit', 'payment'] as FieldQueueKind[]) {
+      const counts: Record<FieldQueueKind, number> = { route: 0, photo: 0, prospect: 0, visit: 0, payment: 0, order: 0 };
+      for (const kind of ['route', 'photo', 'prospect', 'visit', 'payment', 'order'] as FieldQueueKind[]) {
         for (const item of items) {
           if (item.kind !== kind) continue;
           if (counts[kind] >= KIND_LIMITS[kind]) break;
@@ -602,6 +606,7 @@ export function useFieldEngine({ enabled }: UseFieldEngineOptions) {
         prospects: [],
         visits: [],
         payments: [],
+        orders: [],
       };
       for (const item of batch) body[KIND_BODY_KEY[item.kind]].push(item.payload);
 
@@ -834,7 +839,7 @@ export function useFieldEngine({ enabled }: UseFieldEngineOptions) {
   }, [pending]);
 
   const pendingCounts = useMemo(() => {
-    const counts: Record<FieldQueueKind, number> = { route: 0, photo: 0, prospect: 0, visit: 0, payment: 0 };
+    const counts: Record<FieldQueueKind, number> = { route: 0, photo: 0, prospect: 0, visit: 0, payment: 0, order: 0 };
     for (const item of pending) counts[item.kind] += 1;
     return counts;
   }, [pending]);

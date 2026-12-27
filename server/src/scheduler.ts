@@ -3,6 +3,9 @@ import * as erp from './erp.js';
 import * as auth from './auth.js';
 import * as notifications from './notifications.js';
 import * as webhooks from './webhooks.js';
+import * as crm from './crm.js';
+import * as field from './field.js';
+import { runWithTenant } from './tenantContext.js';
 
 /* ------------------------------------------------------------------ */
 /* Tareas programadas: sincronización automática de conectores ERP     */
@@ -82,11 +85,73 @@ function connectorConnectionName(connectorId: string): string {
   return names[connectorId] ?? connectorId;
 }
 
+function dayKeyInCaracas(iso: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Caracas',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+async function notifySalesReminders(): Promise<void> {
+  const today = field.caracasToday();
+  const sinceIso = new Date(`${today}T00:00:00-04:00`).toISOString();
+  for (const tenant of tenants.listTenants()) {
+    if (!tenant.active) continue;
+    const users = auth
+      .listUsers(tenant.id)
+      .filter(
+        (user) =>
+          user.active &&
+          (user.permissions.includes('crm.view') ||
+            user.permissions.includes('crm.manage') ||
+            user.permissions.includes('field.view') ||
+            user.permissions.includes('field.manage')),
+      );
+    for (const user of users) {
+      try {
+        const summary = runWithTenant(tenant.id, () =>
+          crm.getCrmData({ id: user.id, name: user.name, canViewAll: false }, []),
+        );
+        const pending = summary.activities.filter((activity) => activity.status === 'pendiente');
+        const overdue = pending.filter((activity) => dayKeyInCaracas(activity.dueAt) < today);
+        const todayPending = pending.filter((activity) => dayKeyInCaracas(activity.dueAt) === today);
+        if (overdue.length && !notifications.hasNotificationSince(tenant.id, user.id, 'Actividades atrasadas', sinceIso)) {
+          notifications.createNotification({
+            tenantId: tenant.id,
+            userId: user.id,
+            title: 'Actividades atrasadas',
+            message: `Tienes ${overdue.length} actividad(es) atrasada(s). Prioriza la más antigua: ${overdue[0].title}.`,
+            kind: 'warning',
+            link: '/mi-dia',
+          });
+        }
+        if (todayPending.length && !notifications.hasNotificationSince(tenant.id, user.id, 'Agenda de hoy', sinceIso)) {
+          notifications.createNotification({
+            tenantId: tenant.id,
+            userId: user.id,
+            title: 'Agenda de hoy',
+            message: `Tienes ${todayPending.length} actividad(es) programada(s) para hoy. Próxima: ${todayPending[0].title}.`,
+            kind: 'info',
+            link: '/mi-dia',
+          });
+        }
+      } catch (error) {
+        console.warn(`[scheduler] recordatorios de ${user.email}:`, (error as Error).message);
+      }
+    }
+  }
+}
+
 async function tick(): Promise<void> {
   if (running) return;
   running = true;
   try {
     await syncDueErp(autoSyncMinutes());
+    await notifySalesReminders();
   } catch (error) {
     console.warn('[scheduler] error en tick:', (error as Error).message);
   } finally {

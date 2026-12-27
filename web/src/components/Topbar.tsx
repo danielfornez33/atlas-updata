@@ -18,7 +18,7 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
   const [refreshing, setRefreshing] = useState(false);
 
   const canCrm = can(['crm.view', 'crm.manage']);
-  const isMiDia = location.pathname === '/crm' && new URLSearchParams(location.search).get('tab') === 'agenda';
+  const isMiDia = location.pathname === '/mi-dia';
   const pending = crmSummary?.pending ?? 0;
   const overdue = crmSummary?.overdue ?? 0;
   const miDiaTitle = crmSummary?.next
@@ -85,7 +85,7 @@ export function Topbar({ onMenu, onOpenPalette }: { onMenu: () => void; onOpenPa
         {canCrm && (
           <button
             type="button"
-            onClick={() => navigate('/crm?tab=agenda')}
+            onClick={() => navigate('/mi-dia')}
             title={miDiaTitle}
             aria-label={`Mi día: ${pending === 0 ? 'sin tareas pendientes' : `${pending} pendientes${overdue > 0 ? `, ${overdue} atrasadas` : ''}`}`}
             aria-current={isMiDia ? 'page' : undefined}

@@ -42,6 +42,7 @@ import { useAsync } from '../lib/hooks';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { useCredits } from '../context/CreditsContext';
+import { vaultGet, vaultSet } from '../lib/offlineDb';
 import {
   addDaysToKey,
   cn,
@@ -58,6 +59,7 @@ import {
   toDateTimeLocal,
 } from '../lib/format';
 import { PREMIUM_LABELS, PREMIUM_SHORT, costMultiplierFor, fieldCostFor, packCostFor } from '../lib/credits';
+import { downloadActivityIcs, openWhatsAppWithTemplate } from '../lib/calendar';
 import type {
   ActivityStatus,
   ActivityType,
@@ -73,6 +75,8 @@ import type {
   RevealResult,
 } from '../lib/types';
 import { EntitySearchInput } from '../components/EntitySearchInput';
+import { GoalsTab } from '../components/GoalsTab';
+import { CustomerTimeline } from '../components/CustomerTimeline';
 import ListasPage from './Listas';
 import {
   Badge,
@@ -88,13 +92,14 @@ import {
   StatCard,
 } from '../components/ui';
 
-type CrmTab = 'pipeline' | 'agenda' | 'actividades' | 'rendimiento' | 'listas';
+type CrmTab = 'pipeline' | 'agenda' | 'actividades' | 'rendimiento' | 'metas' | 'listas';
 
 const TABS: Array<{ id: CrmTab; label: string; icon: typeof LayoutGrid }> = [
   { id: 'pipeline', label: 'Pipeline', icon: LayoutGrid },
   { id: 'agenda', label: 'Mi día', icon: Sun },
   { id: 'actividades', label: 'Actividades', icon: CheckCircle2 },
   { id: 'rendimiento', label: 'Rendimiento', icon: BarChart3 },
+  { id: 'metas', label: 'Metas', icon: Trophy },
   { id: 'listas', label: 'Listas', icon: ListChecks },
 ];
 
@@ -172,7 +177,7 @@ function applyRevealToEntity(entity: EntitySummary, result: RevealResult): Entit
 export default function CrmPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { can } = useAuth();
+  const { can, features } = useAuth();
   const { toast, refreshCrmSummary } = useApp();
 
   const canManage = can('crm.manage');
@@ -182,7 +187,26 @@ export default function CrmPage() {
   const tabParam = searchParams.get('tab');
   const activeTab: CrmTab = TABS.some((tab) => tab.id === tabParam) ? (tabParam as CrmTab) : 'pipeline';
 
-  const state = useAsync<CrmData>(() => api.get<CrmData>('/crm/data'), [], { keepPrevious: true });
+  const [offlineSnapshot, setOfflineSnapshot] = useState(false);
+  const state = useAsync<CrmData>(
+    async () => {
+      try {
+        const fresh = await api.get<CrmData>('/crm/data');
+        await vaultSet('crm:data:v1', fresh).catch(() => undefined);
+        setOfflineSnapshot(false);
+        return fresh;
+      } catch (error) {
+        const cached = await vaultGet<CrmData>('crm:data:v1').catch(() => null);
+        if (cached) {
+          setOfflineSnapshot(true);
+          return cached;
+        }
+        throw error;
+      }
+    },
+    [],
+    { keepPrevious: true },
+  );
   const data = state.data;
 
   const [createDeal, setCreateDeal] = useState<{ initialCod?: string } | null>(null);
@@ -345,7 +369,12 @@ export default function CrmPage() {
         </div>
       </div>
 
-      {state.error && data && (
+      {offlineSnapshot && (
+        <div className="flex items-center gap-2 rounded-lg border border-amber/35 bg-amber/[0.08] px-3 py-2 text-[11.5px] text-amber-soft">
+          <AlertTriangle className="h-3.5 w-3.5" /> Sin conexión: mostrando la última copia local del CRM. Las acciones de escritura requieren conexión; las visitas, prospectos{features.cartEnabled ? ' y documentos locales' : ''} se registran desde Ruta de campo{features.cartEnabled ? ' o Pedidos' : ''}.
+        </div>
+      )}
+      {state.error && data && !offlineSnapshot && (
         <div className="flex items-center gap-2 rounded-lg border border-amber/30 bg-amber/[0.06] px-3 py-2 text-[11.5px] text-amber-soft">
           <AlertTriangle className="h-3.5 w-3.5" /> {state.error}
         </div>
@@ -402,6 +431,10 @@ export default function CrmPage() {
           canViewAll={canViewAll}
           currentUserId={data?.currentUserId ?? ''}
         />
+      )}
+
+      {activeTab === 'metas' && (
+        <GoalsTab owners={owners} canViewAll={canViewAll} currentUserId={data?.currentUserId ?? ''} />
       )}
 
       {activeTab === 'listas' && <ListasPage embedded />}
@@ -1786,6 +1819,47 @@ function DealDrawer({
                 );
               })}
             </div>
+            {canContacts && phoneDigits.length >= 8 && (
+              <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-md border border-line bg-abyss-900/40 px-2.5 py-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-mist-500">Plantillas WhatsApp:</span>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost !min-h-[22px] !px-2 text-[10.5px]"
+                  onClick={() =>
+                    openWhatsAppWithTemplate(
+                      firstPhone,
+                      `Hola, le escribe ${deal.ownerName}. ¿Cómo está? Le escribo para dar seguimiento a «${deal.title}». ¿Tiene unos minutos para conversar?`,
+                    )
+                  }
+                >
+                  Seguimiento
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost !min-h-[22px] !px-2 text-[10.5px]"
+                  onClick={() =>
+                    openWhatsAppWithTemplate(
+                      firstPhone,
+                      `Hola, le escribe ${deal.ownerName}. Queremos coordinar una visita para conversar sobre «${deal.title}» y revisar sus necesidades de reposición. ¿Qué día y hora le resultan convenientes?`,
+                    )
+                  }
+                >
+                  Coordinar visita
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost !min-h-[22px] !px-2 text-[10.5px]"
+                  onClick={() =>
+                    openWhatsAppWithTemplate(
+                      firstPhone,
+                      `Hola, le escribe ${deal.ownerName}. Le comparto el resumen de «${deal.title}»${deal.products ? `: ${deal.products}` : ''}. Quedo atento a sus comentarios.`,
+                    )
+                  }
+                >
+                  Resumen
+                </button>
+              </div>
+            )}
             {!canContacts && (
               <p className="mt-2 text-[10.5px] leading-relaxed text-mist-500">
                 Tu rol no incluye «Ver datos de contacto»; los campos premium permanecen restringidos.
@@ -2022,6 +2096,23 @@ function DealDrawer({
                           <Check className="h-3.5 w-3.5" />
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost !px-1.5"
+                        title="Añadir a calendario (.ics)"
+                        onClick={() =>
+                          downloadActivityIcs({
+                            id: activity.id,
+                            title: activity.title,
+                            notes: [activity.notes, activity.outcome].filter(Boolean).join(' · '),
+                            dueAt: activity.dueAt,
+                            companyName: deal.empresa.razon_social,
+                            ownerName: activity.ownerName,
+                          })
+                        }
+                      >
+                        <CalendarDays className="h-3.5 w-3.5" />
+                      </button>
                       {canManage && (
                         <button type="button" className="btn btn-xs btn-ghost !px-1.5" title="Editar" onClick={() => onEditActivity(activity)}>
                           <Pencil className="h-3.5 w-3.5" />
@@ -2032,6 +2123,15 @@ function DealDrawer({
                 })}
               </div>
             )}
+          </div>
+
+          {/* Historial unificado del cliente */}
+          <div className="rounded-lg border border-line bg-abyss-925/40 p-4">
+            <div className="mb-3 flex items-center gap-2">
+              <Clock className="h-3.5 w-3.5 text-signal" />
+              <span className="text-[13px] font-semibold text-mist-50">Historial 360 del cliente</span>
+            </div>
+            <CustomerTimeline cod={deal.cod_entidad} compact />
           </div>
         </div>
       </div>

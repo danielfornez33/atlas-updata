@@ -37,6 +37,7 @@ import { useAsync } from '../lib/hooks';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../context/AuthContext';
 import { useCredits } from '../context/CreditsContext';
+import { CustomerTimeline } from '../components/CustomerTimeline';
 import { CHART, churnLabel, churnStyle, sowTierStyle } from '../lib/constants';
 import { costMultiplierFor, fieldCostFor, packCostFor } from '../lib/credits';
 import {
@@ -894,6 +895,7 @@ export default function EmpresaPerfilPage() {
   const canOpps = can('opportunities.view');
   const canContacts = can('contacts.view');
   const canCrm = can('crm.manage');
+  const canCrmView = can(['crm.view', 'crm.manage']);
   const restrictedContacts = !canContacts;
   const visibleTabs = TABS.filter((item) => item.id !== 'cartera' || canOpps);
   const [revealingField, setRevealingField] = useState<string | null>(null);
@@ -1289,6 +1291,12 @@ export default function EmpresaPerfilPage() {
       {tab === 'red' && <NetworkTab cod={cod} role={role} setRole={setRole} />}
       {tab === 'productos' && <ProductsTab cod={cod} />}
       {tab === 'cartera' && canOpps && <PortfolioTab cod={cod} />}
+
+      {canCrmView && (
+        <Panel eyebrow="Actividad comercial y seguimiento" title="Historial 360 del cliente" icon={CalendarClock}>
+          <CustomerTimeline cod={cod} />
+        </Panel>
+      )}
 
       <div className="flex flex-wrap items-start gap-x-5 gap-y-1 rounded-lg border border-line bg-abyss-925/40 px-4 py-3 text-[10.5px] leading-relaxed text-mist-500">
         <span className="flex items-center gap-1.5 font-mono uppercase tracking-[0.14em] text-mist-400">

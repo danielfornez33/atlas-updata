@@ -35,7 +35,7 @@ export function AdminCredits({
   canManage: boolean;
   toast: (message: string, kind?: 'success' | 'error' | 'info' | 'warning') => void;
 }) {
-  const { user } = useAuth();
+  const { user, refresh: refreshAuth } = useAuth();
   const isSuperadmin = user?.roleId === 'superadmin';
   const [selectedTenantId, setSelectedTenantId] = useState('');
   const state = useAsync<AdminCreditsData>(
@@ -51,6 +51,7 @@ export function AdminCredits({
   const [licenseUsersDraft, setLicenseUsersDraft] = useState('');
   const [licenseCreditsDraft, setLicenseCreditsDraft] = useState('');
   const [savingLicense, setSavingLicense] = useState(false);
+  const [savingFeature, setSavingFeature] = useState(false);
 
   useEffect(() => {
     if (data) setCostDraft(data.costs);
@@ -122,6 +123,20 @@ export function AdminCredits({
       toast(errorMessage(error), 'error');
     } finally {
       setSavingLicense(false);
+    }
+  };
+
+  const handleToggleCart = async (cartEnabled: boolean) => {
+    setSavingFeature(true);
+    try {
+      await api.patch(`/admin/tenants/${currentTenantId}/features`, { cartEnabled });
+      toast(`Carrito local ${cartEnabled ? 'activado' : 'desactivado'} para la organización.`, 'success');
+      state.reload();
+      await refreshAuth();
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setSavingFeature(false);
     }
   };
 
@@ -295,6 +310,25 @@ export function AdminCredits({
                   Cada usuario consume de su propio límite diario; se renueva automáticamente cada día.
                 </div>
               </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-line bg-abyss-900/50 px-3 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[12px] font-semibold text-mist-100">Carrito de pedidos y cotizaciones (opcional)</div>
+                <div className="mt-0.5 text-[10.5px] leading-relaxed text-mist-500">
+                  Si está desactivado, el módulo no se muestra ni se menciona en ninguna parte de la interfaz para esta organización.
+                  Los documentos son locales y no modifican el ERP.
+                </div>
+              </div>
+              <label className="flex shrink-0 cursor-pointer items-center gap-2 text-[11.5px] text-mist-200">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 accent-[var(--accent)]"
+                  checked={Boolean(selectedTenant?.cartEnabled)}
+                  disabled={savingFeature || state.loading}
+                  onChange={(event) => void handleToggleCart(event.target.checked)}
+                />
+                {selectedTenant?.cartEnabled ? 'Activado' : 'Desactivado'}
+              </label>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-abyss-900/50 px-3 py-2">
               <div className="text-[11px] leading-relaxed text-mist-500">

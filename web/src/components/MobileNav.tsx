@@ -31,12 +31,12 @@ export function MobileNav({ onMore, menuOpen }: { onMore: () => void; menuOpen: 
     const pending = crmSummary?.pending ?? 0;
     const overdue = crmSummary?.overdue ?? 0;
     items.push({
-      to: '/crm?tab=agenda',
+      to: '/mi-dia',
       label: 'Mi día',
       icon: Sun,
       badge: pending > 0 ? pending : undefined,
       alert: overdue > 0,
-      match: (path) => path === '/crm',
+      match: (path) => path === '/mi-dia' || path === '/crm',
     });
   }
   if (can(['field.view', 'field.manage', 'field.supervise'])) {

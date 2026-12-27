@@ -50,6 +50,7 @@ import { redisStatus } from './redisCache.js';
 import { buildOpenApiSpec } from './openapi.js';
 import * as ai from './ai.js';
 import * as aiHistory from './aiHistory.js';
+import * as sales from './sales.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
@@ -719,7 +720,7 @@ a{color:var(--green)}
       }
       const { token, maxAgeSec } = auth.startSession(result.user.id);
       auth.setSessionCookie(res, token, maxAgeSec);
-      res.json({ user: result.user });
+      res.json({ user: result.user, features: tenants.getTenantFeatures(result.user.tenantId) });
     }),
   );
 
@@ -733,7 +734,7 @@ a{color:var(--green)}
       const user = auth.verifyTwoFactorLogin(challengeToken, code, recoveryCode);
       const { token, maxAgeSec } = auth.startSession(user.id);
       auth.setSessionCookie(res, token, maxAgeSec);
-      res.json({ user });
+      res.json({ user, features: tenants.getTenantFeatures(user.tenantId) });
     },
   );
 
@@ -764,12 +765,15 @@ a{color:var(--green)}
       const user = auth.acceptInvitation(String(req.body?.token ?? ''), String(req.body?.newPassword ?? ''));
       const { token, maxAgeSec } = auth.startSession(user.id);
       auth.setSessionCookie(res, token, maxAgeSec);
-      res.json({ user });
+      res.json({ user, features: tenants.getTenantFeatures(user.tenantId) });
     },
   );
 
   router.get('/auth/me', (req, res) => {
-    res.json({ user: req.user ?? null });
+    res.json({
+      user: req.user ?? null,
+      features: req.user ? tenants.getTenantFeatures(req.user.tenantId) : null,
+    });
   });
 
   router.post('/auth/logout', (req, res) => {
@@ -1714,6 +1718,27 @@ a{color:var(--green)}
       req.user!,
       'tenant.license_update',
       `Licencia de ${tenant.name} actualizada: ${tenant.maxUsers} usuario(s) · ${tenant.dailyCreditsPerUser} crédito(s) diarios por usuario`,
+    );
+    res.json({ tenant });
+  });
+
+  router.patch('/admin/tenants/:id/features', (req, res, next) => {
+    if (req.user!.roleId !== 'superadmin') {
+      next(new workspace.HttpError(403, 'Solo un superadministrador puede ajustar los módulos de una organización.'));
+      return;
+    }
+    const tenantId = String(req.params.id);
+    const current = tenants.getTenant(tenantId);
+    if (!current) {
+      next(new workspace.HttpError(404, 'Organización (tenant) no encontrada.'));
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const tenant = tenants.updateTenantFeatures(tenantId, { cartEnabled: body.cartEnabled === true });
+    auth.recordAudit(
+      req.user!,
+      'tenant.features_update',
+      `Módulos de ${tenant.name} actualizados: carrito ${tenant.cartEnabled ? 'activado' : 'desactivado'}`,
     );
     res.json({ tenant });
   });
@@ -2755,6 +2780,162 @@ a{color:var(--green)}
         }));
       }
     }
+    try {
+      const sellerToday = field.caracasToday();
+      const sellerPeriod = sellerToday.slice(0, 7);
+      const sellerCrmActor = { id: user.id, name: user.name, canViewAll: false };
+      const sellerCrm = crm.getCrmData(sellerCrmActor, []);
+      const sellerPending = sellerCrm.activities
+        .filter((activity) => activity.status === 'pendiente')
+        .sort((a, b) => a.dueAt.localeCompare(b.dueAt));
+      const sellerPortfolio = await buildFieldPortfolio(user.id, user.name).catch(() => ({
+        clients: [] as Array<{
+          cod_entidad: string;
+          razon_social: string;
+          zone: string;
+          lastVisitAt: string | null;
+          lastOutcome: string | null;
+          credit: { status: string; balanceUsd: number };
+          openDeals: number;
+          lastReasonLabel?: string;
+        }>,
+      }));
+      const sellerRoutesToday = field.listRoutesForOwner(user.id, sellerToday, sellerToday);
+      const sellerRouteRaw = sellerRoutesToday[0] ?? null;
+      const sellerRouteStops = sellerRouteRaw
+        ? sellerRouteRaw.stops.slice().sort((a, b) => a.order - b.order)
+        : [];
+      const sellerRisk = sellerPortfolio.clients
+        .map((client) => {
+          const days = client.lastVisitAt
+            ? Math.floor((Date.now() - Date.parse(client.lastVisitAt)) / 86_400_000)
+            : null;
+          const creditRisk =
+            client.credit.status === 'vencido' ||
+            client.credit.status === 'excedido' ||
+            client.credit.status === 'por_vencer';
+          const reasons: string[] = [];
+          if (client.credit.status === 'vencido' || client.credit.status === 'excedido') reasons.push('cartera vencida/excedida');
+          else if (client.credit.status === 'por_vencer') reasons.push('crédito por vencer');
+          if (days === null) reasons.push('sin visitas registradas');
+          else if (days >= 21) reasons.push(`${days} días sin visita`);
+          if (client.openDeals > 0) reasons.push(`${client.openDeals} oportunidad(es) abierta(s)`);
+          const priority =
+            (days === null ? 120 : Math.min(180, days)) +
+            (client.credit.status === 'vencido' || client.credit.status === 'excedido' ? 50 : creditRisk ? 25 : 0) +
+            Math.min(30, client.openDeals * 10);
+          return {
+            name: client.razon_social,
+            zone: client.zone,
+            daysSinceVisit: days,
+            creditStatus: client.credit.status,
+            creditBalanceUsd: client.credit.balanceUsd,
+            reason: reasons.join(' · ') || 'Visita de seguimiento',
+            priority,
+          };
+        })
+        .filter(
+          (client) =>
+            client.daysSinceVisit === null ||
+            client.daysSinceVisit >= 21 ||
+            ['vencido', 'excedido', 'por_vencer'].includes(client.creditStatus),
+        )
+        .sort((a, b) => b.priority - a.priority || a.name.localeCompare(b.name, 'es'))
+        .slice(0, 10)
+        .map(({ priority: _priority, ...rest }) => rest);
+      const sellerPerf = buildSalesPerformance(sellerPeriod, tenantId, user.id, false).rows[0] ?? null;
+      const sellerVisits = field
+        .listVisitsForOwner(user.id)
+        .filter((visit) => monthKeyInCaracas(visit.checkin.at) === sellerPeriod);
+      const sellerPayments = field
+        .listPaymentsForOwner(user.id)
+        .filter((payment) => monthKeyInCaracas(payment.collectedAt) === sellerPeriod);
+      const sellerCartEnabled = tenants.getTenantFeatures(tenantId).cartEnabled;
+      context.seller = {
+        name: user.name,
+        roleName: user.roleName,
+        today: sellerToday,
+        activities: {
+          pending: sellerPending.length,
+          overdue: sellerPending.filter((activity) => dayKeyInCaracas(activity.dueAt) < sellerToday).length,
+          today: sellerPending.filter((activity) => dayKeyInCaracas(activity.dueAt) === sellerToday).length,
+          upcoming: sellerPending.slice(0, 8).map((activity) => ({
+            title: activity.title,
+            type: activity.type,
+            dueAt: activity.dueAt,
+            status: activity.status,
+            empresaNombre: lookupCodesSync([activity.cod_entidad])[0]?.razon_social,
+            notes: activity.notes,
+          })),
+        },
+        route: sellerRouteRaw
+          ? {
+              title: sellerRouteRaw.title,
+              date: sellerRouteRaw.date,
+              zone: sellerRouteRaw.zone,
+              totalStops: sellerRouteStops.length,
+              visitedStops: sellerRouteStops.filter((stop) => stop.status === 'visitado').length,
+              pendingStops: sellerRouteStops
+                .filter((stop) => stop.status !== 'visitado')
+                .slice(0, 8)
+                .map((stop) => ({ name: stop.name, address: stop.address, zone: stop.zone })),
+            }
+          : null,
+        clients: { total: sellerPortfolio.clients.length, atRisk: sellerRisk },
+        month: {
+          visits: sellerVisits.length,
+          effectiveVisits: sellerVisits.filter((visit) => visit.outcome === 'efectiva').length,
+          paymentsCount: sellerPayments.length,
+          paymentsUsd: Math.round(sellerPayments.reduce((sum, payment) => sum + payment.totalUsd, 0) * 100) / 100,
+          pipelineOpenUsd: Math.round(
+            sellerCrm.deals
+              .filter((deal) => deal.ownerId === user.id && deal.stage !== 'ganado' && deal.stage !== 'perdido')
+              .reduce((sum, deal) => sum + deal.amount, 0) * 100,
+          ) / 100,
+          openDeals: sellerCrm.deals.filter(
+            (deal) => deal.ownerId === user.id && deal.stage !== 'ganado' && deal.stage !== 'perdido',
+          ).length,
+        },
+        goal: sellerPerf
+          ? {
+              period: sellerPerf.period,
+              salesTargetUsd: sellerPerf.salesTargetUsd,
+              salesActualUsd: sellerPerf.salesActualUsd,
+              progressPct: sellerPerf.progressPct,
+              baseLabel: sellerPerf.baseLabel,
+              commissionPct: sellerPerf.commissionPct,
+              commissionEstimateUsd: sellerPerf.commissionEstimateUsd,
+              collectionTargetUsd: sellerPerf.collectionTargetUsd,
+              collectionActualUsd: sellerPerf.collectionActualUsd,
+            }
+          : null,
+        ...(sellerCartEnabled
+          ? {
+              orders: (() => {
+                const docs = sales.listDocuments({ id: user.id, name: user.name, canManageAll: false });
+                return {
+                  quotesOpen: docs.filter((doc) => doc.type === 'quote' && (doc.status === 'draft' || doc.status === 'sent')).length,
+                  ordersOpen: docs.filter(
+                    (doc) =>
+                      doc.type === 'order' &&
+                      (doc.status === 'draft' || doc.status === 'sent' || doc.status === 'confirmed'),
+                  ).length,
+                  recent: docs.slice(0, 5).map((doc) => ({
+                    number: doc.number,
+                    type: doc.type,
+                    status: doc.status,
+                    clientName: doc.clientName,
+                    date: doc.date,
+                    totalUsd: doc.totalUsd,
+                  })),
+                };
+              })(),
+            }
+          : {}),
+      };
+    } catch (error) {
+      console.warn('[ai] no se pudo construir el contexto del vendedor:', (error as Error).message);
+    }
     return { context, canSeeErp };
   }
 
@@ -2933,6 +3114,580 @@ a{color:var(--green)}
     res.json({ ok: true });
   });
 
+  /* --------------- Metas, rendimiento y timeline unificado -------- */
+
+  const canViewCart = auth.requireAnyPermission(['crm.view', 'crm.manage', 'field.view', 'field.manage', 'field.supervise']);
+  const canManageCart = auth.requireAnyPermission(['crm.manage', 'field.manage']);
+  const canManageGoals = auth.requireAnyPermission(['crm.view_all', 'field.supervise']);
+  const canUseSellerToday = auth.requireAnyPermission([
+    'crm.view', 'crm.manage', 'field.view', 'field.manage', 'field.supervise',
+  ]);
+
+  function isCartEnabled(tenantId: string): boolean {
+    return tenants.getTenantFeatures(tenantId).cartEnabled;
+  }
+
+  function requireCartEnabled(req: Request, _res: Response, next: NextFunction): void {
+    if (!req.user || !isCartEnabled(req.user.tenantId)) {
+      next(new workspace.HttpError(404, 'Ruta no encontrada.'));
+      return;
+    }
+    next();
+  }
+
+  function cartSalesActor(req: Request): sales.SalesActor {
+    return {
+      id: req.user!.id,
+      name: req.user!.name,
+      canManageAll:
+        req.user!.permissions.includes('crm.view_all') ||
+        req.user!.permissions.includes('field.supervise'),
+    };
+  }
+
+  function dayKeyInCaracas(iso: string): string {
+    const date = new Date(iso);
+    if (!Number.isFinite(date.getTime())) return '';
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Caracas',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  }
+
+  function monthKeyInCaracas(iso: string): string {
+    return dayKeyInCaracas(iso).slice(0, 7);
+  }
+
+  interface SalesPerformanceRow {
+    sellerId: string;
+    sellerName: string;
+    roleName: string;
+    period: string;
+    salesTargetUsd: number;
+    salesActualUsd: number;
+    progressPct: number | null;
+    collectionTargetUsd: number;
+    collectionActualUsd: number;
+    collectionProgressPct: number | null;
+    commissionPct: number;
+    bonusUsd: number;
+    commissionEstimateUsd: number;
+    bonusQualified: boolean;
+    base: 'orders' | 'deals';
+    baseLabel: string;
+    wonDealsUsd: number;
+    orderDocsUsd: number;
+    openOrders: number;
+    openQuotes: number;
+    pipelineOpenUsd: number;
+    openDeals: number;
+    visitsMonth: number;
+    paymentsMonthCount: number;
+    rank: number;
+    goalId: string | null;
+    goalNotes: string;
+  }
+
+  function buildSalesPerformance(period: string, tenantId: string, viewerId: string, canViewAll: boolean) {
+    const cartEnabled = isCartEnabled(tenantId);
+    const crmAll = crm.getCrmData({ id: viewerId, name: 'Sistema', canViewAll: true }, []);
+    const docs = cartEnabled
+      ? sales.listDocuments({ id: viewerId, name: 'Sistema', canManageAll: true })
+      : [];
+    const payments = field.listAllPayments();
+    const visits = field.listAllVisits();
+    const goals = sales.listGoals(period);
+    const sellers = auth
+      .listUsers(tenantId)
+      .filter((user) => user.active && user.roleId !== 'superadmin')
+      .filter((user) => user.permissions.includes('field.manage') || user.permissions.includes('crm.manage'));
+    const rows: SalesPerformanceRow[] = sellers.map((seller) => {
+      const goal = goals.find((entry) => entry.sellerId === seller.id) ?? null;
+      const wonDeals = crmAll.deals.filter(
+        (deal) =>
+          deal.ownerId === seller.id &&
+          deal.stage === 'ganado' &&
+          Boolean(deal.wonAt && monthKeyInCaracas(deal.wonAt) === period),
+      );
+      const wonDealsUsd = roundMoney(wonDeals.reduce((sum, deal) => sum + deal.amount, 0));
+      const sellerDocs = docs.filter((doc) => doc.sellerId === seller.id);
+      const orderDocs = sellerDocs.filter(
+        (doc) =>
+          doc.type === 'order' &&
+          (doc.status === 'confirmed' || doc.status === 'fulfilled') &&
+          doc.date.startsWith(period),
+      );
+      const orderDocsUsd = roundMoney(orderDocs.reduce((sum, doc) => sum + doc.totalUsd, 0));
+      const base: 'orders' | 'deals' = cartEnabled && orderDocs.length > 0 ? 'orders' : 'deals';
+      const salesActualUsd = base === 'orders' ? orderDocsUsd : wonDealsUsd;
+      const salesTargetUsd = goal?.salesTargetUsd ?? 0;
+      const collectionTargetUsd = goal?.collectionTargetUsd ?? 0;
+      const sellerPayments = payments.filter(
+        (payment) => payment.sellerId === seller.id && monthKeyInCaracas(payment.collectedAt) === period,
+      );
+      const collectionActualUsd = roundMoney(sellerPayments.reduce((sum, payment) => sum + payment.totalUsd, 0));
+      const openDeals = crmAll.deals.filter(
+        (deal) => deal.ownerId === seller.id && deal.stage !== 'ganado' && deal.stage !== 'perdido',
+      );
+      const openQuotes = sellerDocs.filter(
+        (doc) => doc.type === 'quote' && (doc.status === 'draft' || doc.status === 'sent') && doc.date.startsWith(period),
+      ).length;
+      const openOrders = sellerDocs.filter(
+        (doc) => doc.type === 'order' && (doc.status === 'draft' || doc.status === 'sent' || doc.status === 'confirmed'),
+      ).length;
+      const bonusQualified = Boolean(goal && salesTargetUsd > 0 && salesActualUsd >= salesTargetUsd);
+      const commissionEstimateUsd = goal
+        ? roundMoney((salesActualUsd * goal.commissionPct) / 100 + (bonusQualified ? goal.bonusUsd : 0))
+        : 0;
+      return {
+        sellerId: seller.id,
+        sellerName: seller.name,
+        roleName: seller.roleName,
+        period,
+        salesTargetUsd,
+        salesActualUsd,
+        progressPct: salesTargetUsd > 0 ? Math.round((salesActualUsd / salesTargetUsd) * 1000) / 10 : null,
+        collectionTargetUsd,
+        collectionActualUsd,
+        collectionProgressPct:
+          collectionTargetUsd > 0 ? Math.round((collectionActualUsd / collectionTargetUsd) * 1000) / 10 : null,
+        commissionPct: goal?.commissionPct ?? 0,
+        bonusUsd: goal?.bonusUsd ?? 0,
+        commissionEstimateUsd,
+        bonusQualified,
+        base,
+        baseLabel: base === 'orders' ? 'Pedidos locales' : 'Oportunidades ganadas',
+        wonDealsUsd,
+        orderDocsUsd,
+        openOrders,
+        openQuotes,
+        pipelineOpenUsd: roundMoney(openDeals.reduce((sum, deal) => sum + deal.amount, 0)),
+        openDeals: openDeals.length,
+        visitsMonth: visits.filter(
+          (visit) => visit.sellerId === seller.id && monthKeyInCaracas(visit.checkin.at) === period,
+        ).length,
+        paymentsMonthCount: sellerPayments.length,
+        rank: 0,
+        goalId: goal?.id ?? null,
+        goalNotes: goal?.notes ?? '',
+      };
+    });
+    rows.sort((a, b) => b.salesActualUsd - a.salesActualUsd || (b.progressPct ?? 0) - (a.progressPct ?? 0) || a.sellerName.localeCompare(b.sellerName, 'es'));
+    rows.forEach((row, index) => {
+      row.rank = index + 1;
+    });
+    const visible = canViewAll ? rows : rows.filter((row) => row.sellerId === viewerId);
+    return { period, cartEnabled, rows: visible };
+  }
+
+  router.get('/crm/performance', canCrmView, (req, res) => {
+    const periodRaw = typeof req.query.period === 'string' ? req.query.period.trim() : '';
+    const period = /^\d{4}-(0[1-9]|1[0-2])$/.test(periodRaw) ? periodRaw : field.caracasToday().slice(0, 7);
+    const actor = crmActor(req);
+    res.json(buildSalesPerformance(period, req.user!.tenantId, req.user!.id, actor.canViewAll));
+  });
+
+  router.get('/crm/goals', canCrmView, (req, res) => {
+    const period = typeof req.query.period === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(req.query.period) ? req.query.period : undefined;
+    const actor = crmActor(req);
+    const goals = sales.listGoals(period).filter((goal) => actor.canViewAll || goal.sellerId === actor.id);
+    res.json({ goals, owners: crmOwners(req.user!.tenantId) });
+  });
+
+  router.put('/crm/goals', canManageGoals, (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const sellerId = String(body.sellerId ?? '').trim();
+    const seller = auth.listUsers(req.user!.tenantId).find((user) => user.id === sellerId && user.active);
+    if (!seller) throw new workspace.HttpError(422, 'El vendedor seleccionado no existe o está inactivo.');
+    const goal = sales.upsertGoal({ ...body, sellerId: seller.id, sellerName: seller.name }, req.user!);
+    auth.recordAudit(
+      req.user!,
+      'crm.goal_save',
+      `Meta ${goal.period} para ${seller.name}: ventas USD ${goal.salesTargetUsd}, comisión ${goal.commissionPct}%`,
+    );
+    res.json({ goal });
+  });
+
+  router.delete('/crm/goals/:id', canManageGoals, (req, res) => {
+    sales.deleteGoal(String(req.params.id));
+    auth.recordAudit(req.user!, 'crm.goal_delete', `Meta ${String(req.params.id)} eliminada`);
+    res.json({ ok: true });
+  });
+
+  router.get(
+    '/crm/timeline',
+    canCrmView,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const cod = String(req.query.cod ?? '').trim();
+      if (!cod) throw new workspace.HttpError(422, 'Indica la empresa para consultar el historial.');
+      const actor = crmActor(req);
+      const tenantId = req.user!.tenantId;
+      const cartEnabled = isCartEnabled(tenantId);
+      const events: Array<Record<string, unknown>> = [];
+      const crmData = crm.getCrmData(actor, crmOwners(tenantId));
+      for (const deal of crmData.deals.filter((item) => item.cod_entidad === cod)) {
+        events.push({
+          id: `deal-${deal.id}`,
+          type: 'deal',
+          at: deal.updatedAt,
+          title: `Oportunidad: ${deal.title}`,
+          detail: `Etapa ${deal.stage} · USD ${deal.amount.toFixed(2)}${deal.lostReason ? ` · Motivo: ${deal.lostReason}` : ''}`,
+          link: '/crm?tab=pipeline',
+          meta: { stage: deal.stage, amount: deal.amount, ownerName: deal.ownerName },
+        });
+      }
+      for (const activity of crmData.activities.filter((item) => item.cod_entidad === cod)) {
+        events.push({
+          id: `activity-${activity.id}`,
+          type: 'activity',
+          at: activity.completedAt || activity.dueAt,
+          title: `${activity.type === 'visita' ? 'Actividad' : activity.type}: ${activity.title}`,
+          detail: `Estado ${activity.status}${activity.outcome ? ` · ${activity.outcome}` : ''}${activity.notes ? ` · ${activity.notes}` : ''}`,
+          link: '/crm?tab=actividades',
+          meta: { status: activity.status, activityType: activity.type, ownerName: activity.ownerName, source: activity.source ?? 'crm' },
+        });
+      }
+      const fieldVisits = field
+        .listAllVisits()
+        .filter((visit) => visit.cod_entidad === cod && (actor.canViewAll || visit.sellerId === actor.id));
+      for (const visit of fieldVisits.slice(0, 60)) {
+        events.push({
+          id: `visit-${visit.id}`,
+          type: 'visit',
+          at: visit.checkin.at,
+          title: `Visita de campo · ${visit.outcome === 'efectiva' ? 'Efectiva' : 'Sin gestión'}`,
+          detail: `${visit.reasonLabel}${visit.nextStep ? ` · Próximo paso: ${visit.nextStep}` : ''}${visit.geofenceAlert ? ' · Alerta de geocerca' : ''}${visit.supervisorComment ? ` · Comentario: ${visit.supervisorComment}` : ''}`,
+          link: '/campo',
+          meta: { sellerName: visit.sellerName, geofenceAlert: visit.geofenceAlert, visitId: visit.id, notes: visit.notes },
+        });
+      }
+      const fieldPayments = field
+        .listAllPayments()
+        .filter((payment) => payment.cod_entidad === cod && (actor.canViewAll || payment.sellerId === actor.id));
+      for (const payment of fieldPayments.slice(0, 60)) {
+        events.push({
+          id: `payment-${payment.id}`,
+          type: 'payment',
+          at: payment.collectedAt,
+          title: `Cobro de campo · USD ${payment.totalUsd.toFixed(2)}`,
+          detail: `${payment.method}${payment.reference ? ` · Ref. ${payment.reference}` : ''} · ${payment.sellerName}`,
+          link: '/campo',
+          meta: { amountUsd: payment.totalUsd, method: payment.method, sellerName: payment.sellerName },
+        });
+      }
+      if (cartEnabled) {
+        const docs = sales
+          .listDocuments({ id: actor.id, name: actor.name, canManageAll: actor.canViewAll })
+          .filter((doc) => doc.clientCod === cod);
+        for (const doc of docs.slice(0, 80)) {
+          events.push({
+            id: `doc-${doc.id}`,
+            type: doc.type === 'quote' ? 'quote' : 'order',
+            at: doc.date,
+            title: `${doc.type === 'quote' ? 'Cotización' : 'Pedido'} local ${doc.number} · USD ${doc.totalUsd.toFixed(2)}`,
+            detail: `Estado ${doc.status} · ${doc.lines.length} línea(s) · ${doc.sellerName}`,
+            link: '/pedidos',
+            meta: { docId: doc.id, status: doc.status, totalUsd: doc.totalUsd, number: doc.number },
+          });
+        }
+      }
+      if (actor.canViewAll && erp.getStatus(tenantId).settings.source === 'erp') {
+        const snapshot = erp.getSnapshot(tenantId);
+        const accountCodes = new Set(
+          snapshot.cuentas.filter((account) => account.cod_entidad === cod).map((account) => account.codigo),
+        );
+        if (accountCodes.size) {
+          for (const order of snapshot.pedidos.filter((item) => accountCodes.has(item.codigo_cliente)).slice(0, 50)) {
+            events.push({
+              id: `erp-order-${order.id}`,
+              type: 'erp_order',
+              at: order.fecha,
+              title: `Pedido ERP ${order.numero} · USD ${order.total_usd.toFixed(2)}`,
+              detail: `Estado ${order.estado} · ${order.lineas.length} línea(s) · solo lectura`,
+              link: '/gerencia',
+              meta: { estado: order.estado, totalUsd: order.total_usd },
+            });
+          }
+          for (const invoice of snapshot.cuentas_por_cobrar.filter((item) => accountCodes.has(item.codigo_cliente)).slice(0, 50)) {
+            events.push({
+              id: `erp-invoice-${invoice.id}`,
+              type: 'erp_invoice',
+              at: invoice.fecha_emision,
+              title: `Factura ERP ${invoice.numero_factura} · saldo USD ${invoice.saldo_usd.toFixed(2)}`,
+              detail: `Vence ${invoice.fecha_vencimiento} · monto USD ${invoice.monto_usd.toFixed(2)} · solo lectura`,
+              link: '/gerencia',
+              meta: { saldoUsd: invoice.saldo_usd, vencimiento: invoice.fecha_vencimiento },
+            });
+          }
+          for (const payment of snapshot.cobros.filter((item) => accountCodes.has(item.codigo_cliente)).slice(0, 50)) {
+            events.push({
+              id: `erp-payment-${payment.id}`,
+              type: 'erp_payment',
+              at: payment.fecha,
+              title: `Cobro ERP USD ${payment.monto_usd.toFixed(2)}`,
+              detail: `${payment.metodo}${payment.referencia ? ` · Ref. ${payment.referencia}` : ''} · solo lectura`,
+              link: '/gerencia',
+              meta: { montoUsd: payment.monto_usd, metodo: payment.metodo },
+            });
+          }
+        }
+      }
+      events.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')));
+      res.json({
+        cod_entidad: cod,
+        empresa: companySummary(cod),
+        events: events.slice(0, 120),
+      });
+    }),
+  );
+
+  /* --------------- Carrito local opcional: cotizaciones/pedidos --- */
+
+  router.get('/sales/documents', requireCartEnabled, canViewCart, (req, res) => {
+    const filters = {
+      type: typeof req.query.type === 'string' ? req.query.type : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      from: typeof req.query.from === 'string' ? req.query.from : undefined,
+      to: typeof req.query.to === 'string' ? req.query.to : undefined,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+    };
+    const documents = sales.listDocuments(cartSalesActor(req), filters);
+    res.json({
+      documents,
+      inventory: field.getInventory(),
+      organizationName: tenants.getTenant(req.user!.tenantId)?.name ?? 'Organización',
+    });
+  });
+
+  router.get('/sales/documents/:id', requireCartEnabled, canViewCart, (req, res) => {
+    const document = sales.getDocument(String(req.params.id), cartSalesActor(req));
+    res.json({ document });
+  });
+
+  router.post('/sales/documents', requireCartEnabled, canManageCart, (req, res) => {
+    const input = (req.body ?? {}) as Record<string, unknown>;
+    const result = sales.createDocument({ ...input, source: input.source ?? 'manual' }, cartSalesActor(req));
+    if (!result.duplicate) {
+      auth.recordAudit(
+        req.user!,
+        'sales.document_create',
+        `${result.document.type === 'quote' ? 'Cotización' : 'Pedido'} local ${result.document.number} · ${result.document.clientName} · USD ${result.document.totalUsd}`,
+      );
+    }
+    res.status(result.duplicate ? 200 : 201).json(result);
+  });
+
+  router.patch('/sales/documents/:id', requireCartEnabled, canManageCart, (req, res) => {
+    const before = sales.getDocument(String(req.params.id), cartSalesActor(req));
+    const previousStatus = before.status;
+    const document = sales.updateDocument(String(req.params.id), (req.body ?? {}) as Record<string, unknown>, cartSalesActor(req));
+    if (document.status !== previousStatus) {
+      auth.recordAudit(
+        req.user!,
+        'sales.document_status',
+        `${document.number} (${document.clientName}): ${previousStatus} → ${document.status}`,
+      );
+      if (document.sellerId !== req.user!.id) {
+        notifications.createNotification({
+          tenantId: req.user!.tenantId,
+          userId: document.sellerId,
+          title: `${document.type === 'quote' ? 'Cotización' : 'Pedido'} ${document.number} actualizado`,
+          message: `${req.user!.name} cambió el estado a ${document.status}.`,
+          kind: document.status === 'cancelled' ? 'warning' : document.status === 'confirmed' || document.status === 'fulfilled' ? 'success' : 'info',
+          link: '/pedidos',
+        });
+      }
+    }
+    res.json({ document });
+  });
+
+  /* --------------- Mi día del vendedor (datos propios) ------------ */
+
+  router.get(
+    '/seller/today',
+    canUseSellerToday,
+    ah(async (req, res) => {
+      await ensureCatalog().catch(() => null);
+      const tenantId = req.user!.tenantId;
+      const user = req.user!;
+      const today = field.caracasToday();
+      const period = today.slice(0, 7);
+      const actor = { id: user.id, name: user.name, canViewAll: false };
+      const crmData = crm.getCrmData(actor, []);
+      const pending = crmData.activities
+        .filter((activity) => activity.status === 'pendiente')
+        .sort((a, b) => a.dueAt.localeCompare(b.dueAt));
+      const todayKey = today;
+      const todayActivities = pending.filter((activity) => dayKeyInCaracas(activity.dueAt) === todayKey);
+      const overdueActivities = pending.filter((activity) => dayKeyInCaracas(activity.dueAt) < todayKey);
+      const upcoming = pending.slice(0, 12).map((activity) => ({
+        ...activity,
+        empresa: companySummary(activity.cod_entidad),
+      }));
+      const portfolio = await buildFieldPortfolio(user.id, user.name);
+      const routes = field.listRoutesForOwner(user.id);
+      const todayRoutes = routes.filter((route) => route.date === today);
+      const todayRoute = todayRoutes[0] ?? null;
+      const routeStops = todayRoute ? todayRoute.stops.slice().sort((a, b) => a.order - b.order) : [];
+      const visitedStops = routeStops.filter((stop) => stop.status === 'visitado').length;
+      const routeSummary = todayRoute
+        ? {
+            id: todayRoute.id,
+            title: todayRoute.title,
+            date: todayRoute.date,
+            zone: todayRoute.zone,
+            totalStops: routeStops.length,
+            visitedStops,
+            pendingStops: routeStops
+              .filter((stop) => stop.status !== 'visitado')
+              .slice(0, 8)
+              .map((stop) => ({ id: stop.id, name: stop.name, address: stop.address, zone: stop.zone, cod_entidad: stop.cod_entidad })),
+          }
+        : null;
+      const riskClients = portfolio.clients
+        .map((client) => {
+          const days = client.lastVisitAt
+            ? Math.floor((Date.now() - Date.parse(client.lastVisitAt)) / 86_400_000)
+            : null;
+          const creditRisk =
+            client.credit.status === 'vencido' ||
+            client.credit.status === 'excedido' ||
+            client.credit.status === 'por_vencer';
+          const priority =
+            (days === null ? 120 : Math.min(180, days)) +
+            (client.credit.status === 'vencido' || client.credit.status === 'excedido' ? 50 : creditRisk ? 25 : 0) +
+            Math.min(30, client.openDeals * 10);
+          const reasons: string[] = [];
+          if (client.credit.status === 'vencido' || client.credit.status === 'excedido') reasons.push('cartera vencida/excedida');
+          else if (client.credit.status === 'por_vencer') reasons.push('crédito por vencer');
+          if (days === null) reasons.push('sin visitas registradas');
+          else if (days >= 21) reasons.push(`${days} días sin visita`);
+          if (client.openDeals > 0) reasons.push(`${client.openDeals} oportunidad(es) abierta(s)`);
+          return {
+            cod_entidad: client.cod_entidad,
+            razon_social: client.razon_social,
+            zone: client.zone,
+            lastVisitAt: client.lastVisitAt,
+            daysSinceVisit: days,
+            creditStatus: client.credit.status,
+            creditBalanceUsd: client.credit.balanceUsd,
+            openDeals: client.openDeals,
+            priority,
+            reason: reasons.join(' · ') || 'Visita de seguimiento',
+          };
+        })
+        .filter((client) => {
+          return (
+            client.daysSinceVisit === null ||
+            client.daysSinceVisit >= 21 ||
+            client.creditStatus === 'vencido' ||
+            client.creditStatus === 'excedido' ||
+            client.creditStatus === 'por_vencer'
+          );
+        })
+        .sort((a, b) => b.priority - a.priority || a.razon_social.localeCompare(b.razon_social, 'es'))
+        .slice(0, 10);
+      const suggestions: Array<{ cod_entidad: string; name: string; zone: string; reason: string; kind: string }> = [];
+      for (const stop of routeSummary?.pendingStops ?? []) {
+        if (stop.cod_entidad) {
+          suggestions.push({
+            cod_entidad: stop.cod_entidad,
+            name: stop.name,
+            zone: stop.zone,
+            reason: 'Parada pendiente de la ruta de hoy',
+            kind: 'route',
+          });
+        }
+      }
+      for (const client of riskClients) {
+        if (suggestions.some((entry) => entry.cod_entidad === client.cod_entidad)) continue;
+        if (suggestions.length >= 10) break;
+        suggestions.push({
+          cod_entidad: client.cod_entidad,
+          name: client.razon_social,
+          zone: client.zone,
+          reason: client.reason,
+          kind: 'risk',
+        });
+      }
+      const perf = buildSalesPerformance(period, tenantId, user.id, false);
+      const goal = perf.rows[0] ?? null;
+      const cartEnabled = isCartEnabled(tenantId);
+      const visitsMonth = field
+        .listVisitsForOwner(user.id)
+        .filter((visit) => monthKeyInCaracas(visit.checkin.at) === period);
+      const paymentsMonth = field
+        .listPaymentsForOwner(user.id)
+        .filter((payment) => monthKeyInCaracas(payment.collectedAt) === period);
+      const payload: Record<string, unknown> = {
+        today,
+        generatedAt: new Date().toISOString(),
+        seller: { id: user.id, name: user.name, roleName: user.roleName },
+        activities: {
+          pending: pending.length,
+          overdue: overdueActivities.length,
+          today: todayActivities.length,
+          upcoming,
+        },
+        route: routeSummary,
+        upcomingRoutes: routes
+          .filter((route) => route.date > today && route.ownerId === user.id)
+          .slice(0, 4)
+          .map((route) => ({
+            id: route.id,
+            title: route.title,
+            date: route.date,
+            zone: route.zone,
+            totalStops: route.stops.length,
+            visitedStops: route.stops.filter((stop) => stop.status === 'visitado').length,
+          })),
+        clients: {
+          total: portfolio.clients.length,
+          atRisk: riskClients.length,
+          risk: riskClients,
+        },
+        suggestions,
+        goal,
+        month: {
+          visits: visitsMonth.length,
+          effectiveVisits: visitsMonth.filter((visit) => visit.outcome === 'efectiva').length,
+          paymentsCount: paymentsMonth.length,
+          paymentsUsd: roundMoney(paymentsMonth.reduce((sum, payment) => sum + payment.totalUsd, 0)),
+          pipelineOpenUsd: roundMoney(
+            crmData.deals
+              .filter((deal) => deal.ownerId === user.id && deal.stage !== 'ganado' && deal.stage !== 'perdido')
+              .reduce((sum, deal) => sum + deal.amount, 0),
+          ),
+          openDeals: crmData.deals.filter(
+            (deal) => deal.ownerId === user.id && deal.stage !== 'ganado' && deal.stage !== 'perdido',
+          ).length,
+        },
+      };
+      if (cartEnabled) {
+        const documents = sales.listDocuments(cartSalesActor(req));
+        payload.orders = {
+          quotesOpen: documents.filter((doc) => doc.type === 'quote' && (doc.status === 'draft' || doc.status === 'sent')).length,
+          ordersOpen: documents.filter(
+            (doc) => doc.type === 'order' && (doc.status === 'draft' || doc.status === 'sent' || doc.status === 'confirmed'),
+          ).length,
+          recent: documents.slice(0, 5).map((doc) => ({
+            id: doc.id,
+            number: doc.number,
+            type: doc.type,
+            status: doc.status,
+            clientName: doc.clientName,
+            date: doc.date,
+            totalUsd: doc.totalUsd,
+          })),
+        };
+      }
+      res.json(payload);
+    }),
+  );
+
   /* --------------- Administración de licencia y créditos ----------- */
 
   const canViewCredits = auth.requirePermission('admin.credits.view');
@@ -3048,6 +3803,42 @@ a{color:var(--green)}
 
   function roundMoney(value: number): number {
     return Math.round(value * 100) / 100;
+  }
+
+  function notifyFieldSupervisors(tenantId: string, title: string, message: string, link = '/campo?tab=supervision') {
+    const recipients = auth
+      .listUsers(tenantId)
+      .filter((user) => user.active && user.permissions.includes('field.supervise'))
+      .map((user) => ({ tenantId: user.tenantId, userId: user.id }));
+    if (recipients.length) {
+      notifications.createNotifications(recipients, { title, message, kind: 'warning', link });
+    }
+  }
+
+  function afterFieldVisitSaved(req: Request, visit: field.FieldVisit): void {
+    try {
+      crm.recordFieldVisitActivity(visit, req.user!.tenantId);
+    } catch (error) {
+      console.warn('[field] no se pudo crear actividad CRM para visita:', (error as Error).message);
+    }
+    if (visit.geofenceAlert) {
+      notifyFieldSupervisors(
+        req.user!.tenantId,
+        'Alerta de geocerca en visita de campo',
+        `${visit.sellerName} registró una visita a ${visit.clientName} fuera del radio permitido (${visit.geofenceRadiusM} m).`,
+      );
+    }
+    if (visit.outcome === 'sin_gestion') {
+      const users = auth
+        .listUsers(visit.sellerId ? req.user!.tenantId : req.user!.tenantId)
+        .filter((user) => user.active && user.id === visit.sellerId);
+      if (users.length) {
+        // Recordatorio ligero al vendedor para reprogramar el próximo paso.
+        const next = visit.nextStep ? ` Próximo paso: ${visit.nextStep}.` : '';
+        // No se envía en cada visita para evitar ruido; solo queda registrado en CRM.
+        void next;
+      }
+    }
   }
 
   function normalizeFieldText(value: string): string {
@@ -3655,7 +4446,8 @@ a{color:var(--green)}
       const limit = Math.min(40, Math.max(1, Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 15));
       const zone = typeof body.zone === 'string' ? body.zone.trim() : '';
       const { clients } = await buildFieldPortfolio(owner.id, owner.name);
-      const pool = clients
+      const targetDayTs = Date.parse(`${date}T12:00:00Z`);
+      const scoredPool = clients
         .filter((client) => {
           if (client.lastVisitAt) {
             if (fieldDayKey(client.lastVisitAt) === date) return false;
@@ -3669,30 +4461,80 @@ a{color:var(--green)}
           }
           return true;
         })
+        .map((client) => {
+          const daysOld = client.lastVisitAt
+            ? Math.max(0, Math.round((targetDayTs - Date.parse(client.lastVisitAt)) / 86_400_000))
+            : 180;
+          const creditBoost =
+            client.credit.status === 'vencido' || client.credit.status === 'excedido'
+              ? 45
+              : client.credit.status === 'por_vencer'
+                ? 22
+                : 0;
+          const dealBoost = Math.min(30, client.openDeals * 10);
+          const lastVisitBoost = client.lastOutcome === 'sin_gestion' ? 8 : 0;
+          const priority = daysOld + creditBoost + dealBoost + lastVisitBoost;
+          const reasons = [
+            creditBoost >= 45
+              ? `crédito ${client.credit.status}`
+              : creditBoost > 0
+                ? 'crédito por vencer'
+                : '',
+            client.openDeals > 0 ? `${client.openDeals} oportunidad(es) abierta(s)` : '',
+            client.lastVisitAt ? `${daysOld} día(s) sin visita` : 'sin visitas registradas',
+            lastVisitBoost > 0 ? 'última visita sin gestión' : '',
+          ].filter(Boolean);
+          return { client, priority, reasons };
+        })
         .sort((a, b) => {
-          const aTs = a.lastVisitAt ? Date.parse(a.lastVisitAt) : 0;
-          const bTs = b.lastVisitAt ? Date.parse(b.lastVisitAt) : 0;
+          if (b.priority !== a.priority) return b.priority - a.priority;
+          const aTs = a.client.lastVisitAt ? Date.parse(a.client.lastVisitAt) : 0;
+          const bTs = b.client.lastVisitAt ? Date.parse(b.client.lastVisitAt) : 0;
           if (aTs !== bTs) return aTs - bTs;
           return (
-            (a.ciudad || '').localeCompare(b.ciudad || '', 'es') ||
-            a.razon_social.localeCompare(b.razon_social, 'es')
+            (a.client.ciudad || '').localeCompare(b.client.ciudad || '', 'es') ||
+            a.client.razon_social.localeCompare(b.client.razon_social, 'es')
           );
         })
         .slice(0, limit);
-      if (!pool.length) {
+      if (!scoredPool.length) {
         throw new workspace.HttpError(
           422,
           'No hay clientes de la cartera que cumplan el criterio (sin visita reciente o fuera de zona).',
         );
       }
+      // Orden geográfico voraz: máxima prioridad como punto de partida y luego el siguiente cliente más cercano por GPS.
+      const remaining = scoredPool.slice();
+      const orderedPool: typeof scoredPool = [];
+      let currentEntry = remaining.shift()!;
+      orderedPool.push(currentEntry);
+      while (remaining.length) {
+        const currentGeo = currentEntry.client.geo;
+        let bestIndex = 0;
+        if (currentGeo) {
+          let bestDistance = Number.POSITIVE_INFINITY;
+          remaining.forEach((candidate, index) => {
+            const candidateGeo = candidate.client.geo;
+            if (!candidateGeo) return;
+            const distance = field.haversineMeters(currentGeo.lat, currentGeo.lng, candidateGeo.lat, candidateGeo.lng);
+            if (distance < bestDistance) {
+              bestDistance = distance;
+              bestIndex = index;
+            }
+          });
+        }
+        currentEntry = remaining.splice(bestIndex, 1)[0];
+        orderedPool.push(currentEntry);
+      }
+      const pool = orderedPool.map((entry) => entry.client);
       const route = field.createRoute(
         {
           date,
           title: `Ruta auto · ${zone || pool[0].ciudad || pool[0].estado || 'cartera'} · ${date}`,
           zone: zone || [pool[0].estado, pool[0].ciudad].filter(Boolean).join(' / '),
-          notes: `Planificada automáticamente: clientes sin visita en ${daysSince}+ días${zone ? ` · zona ${zone}` : ''}.`,
+          notes: `Planificada automáticamente con prioridad comercial y cercanía GPS: clientes sin visita en ${daysSince}+ días${zone ? ` · zona ${zone}` : ''}.`,
           ownerId: owner.id,
-          stops: pool.map((client) => ({
+          stops: orderedPool.map(({ client, priority, reasons }) => ({
             cod_entidad: client.cod_entidad,
             name: client.razon_social,
             address: client.address,
@@ -3700,9 +4542,12 @@ a{color:var(--green)}
             rif: client.rif ?? '',
             lat: client.geo?.lat ?? null,
             lng: client.geo?.lng ?? null,
-            notes: client.lastVisitAt
-              ? `Última visita: ${client.lastVisitAt.slice(0, 10)} · ${client.lastReasonLabel ?? ''}`
-              : 'Sin visitas registradas',
+            notes: [
+              reasons.length ? `Prioridad ${priority}: ${reasons.join(', ')}` : `Prioridad ${priority}`,
+              client.lastVisitAt
+                ? `Última visita: ${client.lastVisitAt.slice(0, 10)} · ${client.lastReasonLabel ?? ''}`
+                : 'Sin visitas registradas',
+            ].join(' · '),
           })),
         },
         actor,
@@ -3711,9 +4556,9 @@ a{color:var(--green)}
       auth.recordAudit(
         req.user!,
         'field.route_auto',
-        `Ruta ${route.id} · ${pool.length} parada(s) · ${owner.name} · sin visita ${daysSince}+ días`,
+        `Ruta ${route.id} · ${pool.length} parada(s) · ${owner.name} · sin visita ${daysSince}+ días · priorizada y ordenada por cercanía`,
       );
-      res.status(201).json({ route, count: pool.length, daysSince });
+      res.status(201).json({ route, count: pool.length, daysSince, optimized: true });
     }),
   );
 
@@ -3759,6 +4604,7 @@ a{color:var(--green)}
         'field.visit',
         `Visita a ${visit.clientName} · ${visit.outcome === 'efectiva' ? 'efectiva' : 'sin gestión'}${visit.geofenceAlert ? ' · alerta de geocerca' : ''}`,
       );
+      afterFieldVisitSaved(req, visit);
     }
     res.status(result.duplicate ? 200 : 201).json(result);
   }));
@@ -3776,11 +4622,13 @@ a{color:var(--green)}
       const prospects = Array.isArray(body.prospects) ? (body.prospects as Record<string, unknown>[]) : [];
       const visits = Array.isArray(body.visits) ? (body.visits as Record<string, unknown>[]) : [];
       const payments = Array.isArray(body.payments) ? (body.payments as Record<string, unknown>[]) : [];
+      const orders = Array.isArray(body.orders) ? (body.orders as Record<string, unknown>[]) : [];
       if (routes.length > 10) throw new workspace.HttpError(422, 'Máximo 10 rutas por lote.');
       if (photos.length > 30) throw new workspace.HttpError(422, 'Máximo 30 adjuntos por lote.');
       if (prospects.length > 25) throw new workspace.HttpError(422, 'Máximo 25 prospectos por lote.');
       if (visits.length > 25) throw new workspace.HttpError(422, 'Máximo 25 visitas por lote.');
       if (payments.length > 25) throw new workspace.HttpError(422, 'Máximo 25 cobros por lote.');
+      if (orders.length > 12) throw new workspace.HttpError(422, 'Máximo 12 documentos por lote.');
 
       type SyncResult = { id: string; ok: boolean; duplicate?: boolean; error?: string };
       const result: {
@@ -3789,7 +4637,8 @@ a{color:var(--green)}
         prospects: SyncResult[];
         visits: SyncResult[];
         payments: SyncResult[];
-      } = { routes: [], photos: [], prospects: [], visits: [], payments: [] };
+        orders: SyncResult[];
+      } = { routes: [], photos: [], prospects: [], visits: [], payments: [], orders: [] };
       const fail = (error: unknown) => (error instanceof Error ? error.message : 'Error al procesar el registro');
 
       for (const route of routes) {
@@ -3825,6 +4674,7 @@ a{color:var(--green)}
         try {
           const saved = field.saveVisit(visit, actor);
           result.visits.push({ id: saved.visit.id, ok: true, duplicate: saved.duplicate });
+          if (!saved.duplicate) afterFieldVisitSaved(req, saved.visit);
         } catch (error) {
           result.visits.push({ id, ok: false, error: fail(error) });
         }
@@ -3838,8 +4688,18 @@ a{color:var(--green)}
           result.payments.push({ id, ok: false, error: fail(error) });
         }
       }
+      for (const order of orders) {
+        const id = String(order.id ?? '');
+        try {
+          if (!isCartEnabled(req.user!.tenantId)) throw new workspace.HttpError(404, 'Ruta no encontrada.');
+          const saved = sales.createDocument({ ...order, source: 'field' }, cartSalesActor(req));
+          result.orders.push({ id: saved.document.id, ok: true, duplicate: saved.duplicate });
+        } catch (error) {
+          result.orders.push({ id, ok: false, error: fail(error) });
+        }
+      }
 
-      const all = [...result.routes, ...result.photos, ...result.prospects, ...result.visits, ...result.payments];
+      const all = [...result.routes, ...result.photos, ...result.prospects, ...result.visits, ...result.payments, ...result.orders];
       const summary = {
         received: all.length,
         saved: all.filter((item) => item.ok && !item.duplicate).length,
@@ -3850,12 +4710,87 @@ a{color:var(--green)}
         auth.recordAudit(
           req.user!,
           'field.sync',
-          `Lote de campo: ${result.routes.filter((i) => i.ok).length} ruta(s), ${result.photos.filter((i) => i.ok).length} adjunto(s), ${result.prospects.filter((i) => i.ok).length} prospecto(s), ${result.visits.filter((i) => i.ok).length} visita(s), ${result.payments.filter((i) => i.ok).length} cobro(s)`,
+          `Lote de campo: ${result.routes.filter((i) => i.ok).length} ruta(s), ${result.photos.filter((i) => i.ok).length} adjunto(s), ${result.prospects.filter((i) => i.ok).length} prospecto(s), ${result.visits.filter((i) => i.ok).length} visita(s), ${result.payments.filter((i) => i.ok).length} cobro(s)${result.orders.filter((i) => i.ok).length ? `, ${result.orders.filter((i) => i.ok).length} documento(s) locales` : ''}`,
         );
       }
       res.json({ ok: true, serverTime: new Date().toISOString(), results: result, summary });
     }),
   );
+
+  router.get('/field/visits/:id', canFieldAccess, (req, res) => {
+    const visit = field.listAllVisits().find((entry) => entry.id === String(req.params.id));
+    if (!visit) throw new workspace.HttpError(404, 'Visita no encontrada.');
+    const actor = fieldActor(req);
+    if (!actor.canSupervise && visit.sellerId !== actor.id) {
+      throw new workspace.HttpError(403, 'No puedes ver visitas de otro vendedor.');
+    }
+    res.json({ visit });
+  });
+
+  router.patch('/field/visits/:id/comment', canFieldSupervise, (req, res) => {
+    const visit = field.addVisitComment(
+      String(req.params.id),
+      String(req.body?.comment ?? ''),
+      { id: req.user!.id, name: req.user!.name },
+    );
+    auth.recordAudit(req.user!, 'field.visit_comment', `Comentario de supervisión en visita a ${visit.clientName}`);
+    if (visit.sellerId && visit.sellerId !== req.user!.id) {
+      notifications.createNotification({
+        tenantId: req.user!.tenantId,
+        userId: visit.sellerId,
+        title: 'Comentario de supervisión en tu visita',
+        message: `${req.user!.name} comentó la visita a ${visit.clientName}: ${String(visit.supervisorComment ?? '').slice(0, 180)}`,
+        kind: 'info',
+        link: '/campo',
+      });
+    }
+    res.json({ visit });
+  });
+
+  router.get(
+    '/field/inventory',
+    canFieldAccess,
+    (req, res) => {
+      res.json({ items: field.getInventory() });
+    },
+  );
+
+  router.post('/field/inventory', canFieldSupervise, (req, res) => {
+    const item = field.saveInventoryItem((req.body ?? {}) as Record<string, unknown>, { name: req.user!.name });
+    auth.recordAudit(req.user!, 'field.inventory_save', `Producto local ${item.sku} · ${item.name}`);
+    res.status(201).json({ item });
+  });
+
+  router.post('/field/inventory/import', canFieldSupervise, (req, res) => {
+    const rows = Array.isArray(req.body?.items) ? (req.body.items as Array<Record<string, unknown>>) : [];
+    if (!rows.length) throw new workspace.HttpError(422, 'Envía al menos un producto para importar.');
+    const result = field.importInventory(rows, { name: req.user!.name });
+    auth.recordAudit(
+      req.user!,
+      'field.inventory_import',
+      `Importación local de productos: ${result.imported} nuevo(s), ${result.updated} actualizado(s), ${result.errors.length} error(es)`,
+    );
+    res.json({ ...result, inventory: field.getInventory() });
+  });
+
+  router.post('/field/prospects/import', canFieldManage, (req, res) => {
+    const rows = Array.isArray(req.body?.items) ? (req.body.items as Array<Record<string, unknown>>) : [];
+    if (!rows.length) throw new workspace.HttpError(422, 'Envía al menos un prospecto para importar.');
+    if (rows.length > 500) throw new workspace.HttpError(422, 'Máximo 500 prospectos por importación.');
+    const actor = fieldActor(req);
+    let imported = 0;
+    const errors: Array<{ row: number; error: string }> = [];
+    rows.forEach((row, index) => {
+      try {
+        field.saveProspect(row, actor);
+        imported += 1;
+      } catch (error) {
+        errors.push({ row: index + 1, error: error instanceof Error ? error.message : 'Fila inválida' });
+      }
+    });
+    auth.recordAudit(req.user!, 'field.prospect_import', `Importación de prospectos: ${imported} creado(s), ${errors.length} error(es)`);
+    res.json({ imported, errors });
+  });
 
   router.get('/field/photos/:id', canFieldAccess, (req, res) => {
     const attachment = field.getAttachment(String(req.params.id));

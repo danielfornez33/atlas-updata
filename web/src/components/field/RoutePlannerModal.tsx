@@ -16,7 +16,7 @@ import { api } from '../../lib/api';
 import { useApp } from '../../context/AppContext';
 import { cn, errorMessage, fmtInt } from '../../lib/format';
 import { daysSinceIso, creditMeta, fmtFieldDate, zoneOfClient } from '../../lib/fieldUi';
-import { newLocalId, type FieldEngine } from '../../lib/fieldOffline';
+import { haversineMeters, newLocalId, type FieldEngine } from '../../lib/fieldOffline';
 import type { FieldClient, FieldRoute } from '../../lib/types';
 import { ModalShell } from './FieldModals';
 
@@ -172,9 +172,10 @@ export function RoutePlannerModal({
         onClose();
         return;
       }
-      // Sin conexión: misma lógica de selección calculada en el dispositivo
+      // Sin conexión: misma lógica de prioridad comercial + cercanía GPS calculada en el dispositivo
       const targetZone = normalizeText(autoZone);
-      const pool = data.clients
+      const targetTs = Date.parse(`${date}T12:00:00Z`);
+      const scored = data.clients
         .filter((client) => {
           if (client.lastVisitAt) {
             const daysAgo = daysSinceIso(client.lastVisitAt) ?? 0;
@@ -186,28 +187,89 @@ export function RoutePlannerModal({
           }
           return true;
         })
+        .map((client) => {
+          const daysOld = client.lastVisitAt
+            ? Math.max(0, Math.round((targetTs - Date.parse(client.lastVisitAt)) / 86_400_000))
+            : 180;
+          const creditBoost =
+            client.credit.status === 'vencido' || client.credit.status === 'excedido'
+              ? 45
+              : client.credit.status === 'por_vencer'
+                ? 22
+                : 0;
+          const dealBoost = Math.min(30, client.openDeals * 10);
+          const lastVisitBoost = client.lastOutcome === 'sin_gestion' ? 8 : 0;
+          const priority = daysOld + creditBoost + dealBoost + lastVisitBoost;
+          const reasons = [
+            creditBoost >= 45
+              ? `crédito ${client.credit.status}`
+              : creditBoost > 0
+                ? 'crédito por vencer'
+                : '',
+            client.openDeals > 0 ? `${client.openDeals} oportunidad(es) abierta(s)` : '',
+            client.lastVisitAt ? `${daysOld} día(s) sin visita` : 'sin visitas registradas',
+          ].filter(Boolean);
+          return { client, priority, reasons };
+        })
         .sort((a, b) => {
-          const aTs = a.lastVisitAt ? Date.parse(a.lastVisitAt) : 0;
-          const bTs = b.lastVisitAt ? Date.parse(b.lastVisitAt) : 0;
+          if (b.priority !== a.priority) return b.priority - a.priority;
+          const aTs = a.client.lastVisitAt ? Date.parse(a.client.lastVisitAt) : 0;
+          const bTs = b.client.lastVisitAt ? Date.parse(b.client.lastVisitAt) : 0;
           if (aTs !== bTs) return aTs - bTs;
           return (
-            (a.ciudad || '').localeCompare(b.ciudad || '', 'es') ||
-            a.razon_social.localeCompare(b.razon_social, 'es')
+            (a.client.ciudad || '').localeCompare(b.client.ciudad || '', 'es') ||
+            a.client.razon_social.localeCompare(b.client.razon_social, 'es')
           );
         })
         .slice(0, max);
-      if (!pool.length) {
+      if (!scored.length) {
         setError('No hay clientes de la cartera que cumplan el criterio (sin visita reciente o fuera de zona).');
         setSaving(false);
         return;
       }
+      const remaining = scored.slice();
+      const ordered: typeof scored = [];
+      let current = remaining.shift()!;
+      ordered.push(current);
+      while (remaining.length) {
+        const currentGeo = current.client.geo;
+        let bestIndex = 0;
+        if (currentGeo) {
+          let bestDistance = Number.POSITIVE_INFINITY;
+          remaining.forEach((candidate, index) => {
+            if (!candidate.client.geo) return;
+            const distance = haversineMeters(
+              currentGeo.lat,
+              currentGeo.lng,
+              candidate.client.geo.lat,
+              candidate.client.geo.lng,
+            );
+            if (distance < bestDistance) {
+              bestDistance = distance;
+              bestIndex = index;
+            }
+          });
+        }
+        current = remaining.splice(bestIndex, 1)[0];
+        ordered.push(current);
+      }
+      const pool = ordered.map((entry) => entry.client);
       const routeZone = autoZone.trim() || [pool[0].estado, pool[0].ciudad].filter(Boolean).join(' / ');
       const payload = buildOfflineRoutePayload(pool, {
         title: `Ruta auto · ${routeZone || 'cartera'} · ${date}`,
         zone: routeZone,
-        notes: `Planificada sin conexión: clientes sin visita en ${days}+ días${autoZone.trim() ? ` · zona ${autoZone.trim()}` : ''}.`,
+        notes: `Planificada sin conexión por prioridad comercial y cercanía GPS: clientes sin visita en ${days}+ días${autoZone.trim() ? ` · zona ${autoZone.trim()}` : ''}.`,
       });
-      await engine.enqueue('route', payload);
+      // Añade la razón de prioridad a las notas de cada parada.
+      const payloadWithNotes = {
+        ...payload,
+        stops: payload.stops.map((stop, index) => {
+          const entry = ordered[index];
+          const reasons = entry?.reasons.length ? `Prioridad ${entry.priority}: ${entry.reasons.join(', ')}` : `Prioridad ${entry?.priority ?? ''}`;
+          return { ...stop, notes: stop.notes ? `${reasons} · ${stop.notes}` : reasons };
+        }),
+      };
+      await engine.enqueue('route', payloadWithNotes);
       toast(`Ruta guardada con ${pool.length} parada${pool.length === 1 ? '' : 's'}. Se sincronizará al recuperar señal.`, 'success');
       onClose();
     } catch (err) {

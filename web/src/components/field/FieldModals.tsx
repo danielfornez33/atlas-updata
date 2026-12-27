@@ -39,6 +39,8 @@ import {
   waPhoneUrl,
   zoneOfClient,
 } from '../../lib/fieldUi';
+import { DictationButton } from '../DictationButton';
+import { SignaturePad } from '../SignaturePad';
 import type {
   CreditStatus,
   FieldClient,
@@ -502,6 +504,7 @@ export function VisitModal({
   const [notes, setNotes] = useState('');
   const [nextStep, setNextStep] = useState('');
   const [photos, setPhotos] = useState<VisitPhoto[]>([]);
+  const [signatureDataUrl, setSignatureDataUrl] = useState<string | null>(null);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [voice, setVoice] = useState<VoiceClip | null>(null);
   const [recording, setRecording] = useState(false);
@@ -675,12 +678,16 @@ export function VisitModal({
     setPhotoBusy(true);
     try {
       const compressed = await compressImage(file, engine.lowEnd);
+      const stampLabel = `${info.clientName} · ${new Date().toLocaleString('es-VE')}`;
+      const stamped = await stampPhotoDataUrl(compressed.dataUrl, stampLabel).catch(() => compressed.dataUrl);
+      const finalDataUrl = stamped.length <= 1_150_000 ? stamped : compressed.dataUrl;
+      const finalBytes = Math.round((finalDataUrl.slice(finalDataUrl.indexOf(',') + 1).length * 3) / 4);
       setPhotos((previous) => [
         ...previous,
         {
           id: newLocalId('photo'),
-          dataUrl: compressed.dataUrl,
-          bytes: compressed.bytes,
+          dataUrl: finalDataUrl,
+          bytes: finalBytes,
           originalBytes: compressed.originalBytes,
           quality: compressed.quality,
         },
@@ -765,7 +772,7 @@ export function VisitModal({
       recTimerRef.current = window.setInterval(() => {
         recSecondsRef.current += 1;
         setRecordSeconds(recSecondsRef.current);
-        if (recSecondsRef.current >= 15) finishRecordingRef.current();
+        if (recSecondsRef.current >= 30) finishRecordingRef.current();
       }, 1000);
     } catch (error) {
       streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -848,6 +855,11 @@ export function VisitModal({
     if (voice) {
       entries.push({ kind: 'photo', payload: { id: voice.id, kind: 'audio', dataUrl: voice.dataUrl } });
     }
+    let signatureId: string | null = null;
+    if (signatureDataUrl) {
+      signatureId = newLocalId('sign');
+      entries.push({ kind: 'photo', payload: { id: signatureId, kind: 'firma', dataUrl: signatureDataUrl } });
+    }
     const payload = {
       id: visitId,
       routeId: info.routeId,
@@ -871,6 +883,7 @@ export function VisitModal({
       nextStep: nextStep.trim(),
       photos: photos.map((photo) => photo.id),
       voiceNoteId: voice?.id ?? null,
+      signatureId,
       payment: paymentPayload,
       durationSec: checkout
         ? Math.max(0, Math.round((Date.parse(checkout.at) - Date.parse(checkin.at)) / 1000))
@@ -1163,9 +1176,12 @@ export function VisitModal({
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <label className="label" htmlFor="visit-notes">
-                Notas de la visita
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="label" htmlFor="visit-notes">
+                  Notas de la visita
+                </label>
+                <DictationButton onText={(text) => setNotes((prev) => (prev ? `${prev} ${text}` : text))} />
+              </div>
               <textarea
                 id="visit-notes"
                 className="input mt-1 min-h-[74px] resize-y"
@@ -1176,9 +1192,12 @@ export function VisitModal({
               />
             </div>
             <div>
-              <label className="label" htmlFor="visit-next">
-                Próximo paso / próxima visita
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="label" htmlFor="visit-next">
+                  Próximo paso / próxima visita
+                </label>
+                <DictationButton onText={(text) => setNextStep((prev) => (prev ? `${prev} ${text}` : text))} />
+              </div>
               <textarea
                 id="visit-next"
                 className="input mt-1 min-h-[74px] resize-y"
@@ -1188,6 +1207,13 @@ export function VisitModal({
                 maxLength={600}
               />
             </div>
+          </div>
+          <div className="rounded-lg border border-line bg-abyss-900/35 p-3">
+            <SignaturePad
+              onChange={setSignatureDataUrl}
+              label="Firma del cliente (opcional)"
+              height={110}
+            />
           </div>
         </div>
 
@@ -1214,7 +1240,7 @@ export function VisitModal({
             )}
             {recording && (
               <button type="button" className="btn btn-sm btn-danger" onClick={stopRecording}>
-                <Square className="h-3.5 w-3.5" /> Detener grabación ({recordSeconds}s / 15s)
+                <Square className="h-3.5 w-3.5" /> Detener grabación ({recordSeconds}s / 30s)
               </button>
             )}
             {voice && (
@@ -1629,9 +1655,12 @@ export function ProspectModal({ engine, onClose }: { engine: FieldEngine; onClos
         </div>
 
         <div>
-          <label className="label" htmlFor="prospect-notes">
-            Notas
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="label" htmlFor="prospect-notes">
+              Notas
+            </label>
+            <DictationButton onText={(text) => setNotes((prev) => (prev ? `${prev} ${text}` : text))} />
+          </div>
           <textarea
             id="prospect-notes"
             className="input mt-1 min-h-[64px] resize-y"
@@ -1754,6 +1783,38 @@ export interface CreditTarget {
   rif?: string | null;
   zone?: string;
   credit: CreditStatus;
+}
+
+async function stampPhotoDataUrl(dataUrl: string, label: string): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        const barHeight = Math.max(26, Math.round(canvas.height * 0.085));
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+        ctx.fillRect(0, canvas.height - barHeight, canvas.width, barHeight);
+        ctx.fillStyle = '#ffffff';
+        const fontSize = Math.max(12, Math.round(canvas.width * 0.022));
+        ctx.font = `600 ${fontSize}px sans-serif`;
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label.slice(0, 90), 10, canvas.height - barHeight / 2);
+        resolve(canvas.toDataURL('image/jpeg', 0.72));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
 }
 
 export function CreditModal({
@@ -2114,3 +2175,122 @@ export function InventoryEditModal({
   );
 }
 
+export function InventoryCreateModal({
+  engine,
+  onClose,
+}: {
+  engine: FieldEngine;
+  onClose: () => void;
+}) {
+  const { toast } = useApp();
+  const [sku, setSku] = useState('');
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState('General');
+  const [unit, setUnit] = useState('unidad');
+  const [barcode, setBarcode] = useState('');
+  const [stock, setStock] = useState('0');
+  const [reserved, setReserved] = useState('0');
+  const [priceUsd, setPriceUsd] = useState('0');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const save = async () => {
+    const skuClean = sku.trim().toUpperCase();
+    if (!/^[A-Z0-9][A-Z0-9._-]{1,39}$/.test(skuClean)) {
+      setError('SKU inválido (2 a 40 caracteres: letras, números, punto, guion o guion bajo).');
+      return;
+    }
+    if (name.trim().length < 2) {
+      setError('Indica el nombre del producto.');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await api.post('/field/inventory', {
+        sku: skuClean,
+        name: name.trim(),
+        category: category.trim() || 'General',
+        unit: unit.trim() || 'unidad',
+        barcode: barcode.trim(),
+        stock: Math.max(0, Math.round(Number(stock) || 0)),
+        reserved: Math.max(0, Math.round(Number(reserved) || 0)),
+        priceUsd: Math.max(0, Number(priceUsd.replace(',', '.')) || 0),
+      });
+      toast(`Producto local ${skuClean} guardado.`, 'success');
+      await engine.refresh();
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      title="Nuevo producto local"
+      subtitle="Catálogo local de apoyo comercial"
+      onClose={onClose}
+      icon={<Package className="h-4 w-4" />}
+      maxWidth="max-w-lg"
+      footer={
+        <>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onClose} disabled={saving}>
+            Cancelar
+          </button>
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => void save()} disabled={saving || !engine.online}>
+            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+            Guardar producto
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-3 p-4">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label className="label" htmlFor="new-inv-sku">SKU</label>
+            <input id="new-inv-sku" className="input mt-1" value={sku} onChange={(event) => setSku(event.target.value)} placeholder="Ej. MED-100" />
+          </div>
+          <div>
+            <label className="label" htmlFor="new-inv-barcode">Código de barras</label>
+            <input id="new-inv-barcode" className="input mt-1" value={barcode} onChange={(event) => setBarcode(event.target.value)} placeholder="Opcional" />
+          </div>
+        </div>
+        <div>
+          <label className="label" htmlFor="new-inv-name">Nombre</label>
+          <input id="new-inv-name" className="input mt-1" value={name} onChange={(event) => setName(event.target.value)} placeholder="Ej. Ibuprofeno 400 mg x 10 tab" />
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label className="label" htmlFor="new-inv-category">Categoría</label>
+            <input id="new-inv-category" className="input mt-1" value={category} onChange={(event) => setCategory(event.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="new-inv-unit">Presentación</label>
+            <input id="new-inv-unit" className="input mt-1" value={unit} onChange={(event) => setUnit(event.target.value)} />
+          </div>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div>
+            <label className="label" htmlFor="new-inv-stock">Stock</label>
+            <input id="new-inv-stock" type="number" min="0" className="input mt-1" value={stock} onChange={(event) => setStock(event.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="new-inv-reserved">Reservado</label>
+            <input id="new-inv-reserved" type="number" min="0" className="input mt-1" value={reserved} onChange={(event) => setReserved(event.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="new-inv-price">Precio USD</label>
+            <input id="new-inv-price" type="number" min="0" step="0.01" className="input mt-1" value={priceUsd} onChange={(event) => setPriceUsd(event.target.value)} />
+          </div>
+        </div>
+        {error && (
+          <div className="flex items-start gap-1.5 rounded-lg border border-rose-400/35 bg-rose-400/10 px-3 py-2 text-[11.5px] text-rose-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {error}
+          </div>
+        )}
+      </div>
+    </ModalShell>
+  );
+}

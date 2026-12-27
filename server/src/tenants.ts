@@ -19,8 +19,14 @@ export interface Tenant extends TenantLicense {
   name: string;
   slug: string;
   active: boolean;
+  /** Módulo opcional de carrito/pedidos/cotizaciones locales. Apagado por defecto. */
+  cartEnabled: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TenantFeatures {
+  cartEnabled: boolean;
 }
 
 interface TenantStore {
@@ -69,6 +75,7 @@ function defaultTenant(): Tenant {
     name: 'Droguería Vitalclinic',
     slug: 'drogueria-vitalclinic',
     active: true,
+    cartEnabled: false,
     maxUsers: DEFAULT_TENANT_LICENSE.maxUsers,
     dailyCreditsPerUser: DEFAULT_TENANT_LICENSE.dailyCreditsPerUser,
     createdAt: now,
@@ -86,6 +93,7 @@ function normalizeStore(input: unknown): TenantStore {
       name: typeof item.name === 'string' && item.name.trim() ? item.name : (item.id as string),
       slug: typeof item.slug === 'string' && item.slug.trim() ? item.slug : (item.id as string),
       active: item.active !== false,
+      cartEnabled: item.cartEnabled === true,
       maxUsers: clampInt(item.maxUsers, DEFAULT_TENANT_LICENSE.maxUsers, 1, 500),
       dailyCreditsPerUser: clampInt(item.dailyCreditsPerUser, DEFAULT_TENANT_LICENSE.dailyCreditsPerUser, 1, 10_000),
       createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
@@ -174,6 +182,7 @@ export function createTenant(input: Record<string, unknown>): Tenant {
     name,
     slug,
     active: true,
+    cartEnabled: input.cartEnabled === true,
     maxUsers,
     dailyCreditsPerUser,
     createdAt: now,
@@ -207,6 +216,23 @@ export function updateTenantLicense(id: string, input: Record<string, unknown>):
   }
   tenant.maxUsers = hasUsers ? parseMaxUsers(input.maxUsers, tenant.maxUsers) : tenant.maxUsers;
   tenant.dailyCreditsPerUser = hasCredits ? parseDailyCredits(input.dailyCreditsPerUser, tenant.dailyCreditsPerUser) : tenant.dailyCreditsPerUser;
+  tenant.updatedAt = new Date().toISOString();
+  persist();
+  return tenant;
+}
+
+export function getTenantFeatures(tenantId: string): TenantFeatures {
+  const tenant = getTenant(tenantId);
+  return { cartEnabled: tenant?.cartEnabled === true };
+}
+
+export function updateTenantFeatures(id: string, input: Record<string, unknown>): Tenant {
+  const tenant = getTenant(id);
+  if (!tenant) throw new HttpError(404, 'Organización (tenant) no encontrada.');
+  if (input.cartEnabled === undefined) {
+    throw new HttpError(422, 'Indica el estado del módulo de carrito.');
+  }
+  tenant.cartEnabled = input.cartEnabled === true;
   tenant.updatedAt = new Date().toISOString();
   persist();
   return tenant;

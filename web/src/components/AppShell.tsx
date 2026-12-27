@@ -64,7 +64,7 @@ export function AppShell() {
       if (event.altKey && !event.ctrlKey && !event.metaKey && key === 'm') {
         if (can(['crm.view', 'crm.manage'])) {
           event.preventDefault();
-          navigate('/crm?tab=agenda');
+          navigate('/mi-dia');
         }
         return;
       }

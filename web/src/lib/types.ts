@@ -1001,6 +1001,10 @@ export interface FieldVisit {
   nextStep: string;
   photos: string[];
   voiceNoteId: string | null;
+  signatureId?: string | null;
+  supervisorComment?: string;
+  commentedAt?: string;
+  commentedBy?: string;
   paymentId?: string | null;
   durationSec: number | null;
   geofenceRadiusM: number;
@@ -1059,6 +1063,7 @@ export interface InventoryItem {
   name: string;
   category: string;
   unit: string;
+  barcode?: string;
   stock: number;
   reserved: number;
   priceUsd: number;
@@ -1272,6 +1277,7 @@ export interface FieldSyncResponse {
     visits: FieldSyncResultItem[];
     payments: FieldSyncResultItem[];
     routes?: FieldSyncResultItem[];
+    orders?: FieldSyncResultItem[];
   };
   summary: {
     received: number;
@@ -1419,11 +1425,16 @@ export interface TenantLicense {
   dailyCreditsPerUser: number;
 }
 
+export interface TenantFeatures {
+  cartEnabled: boolean;
+}
+
 export interface Tenant extends TenantLicense {
   id: string;
   name: string;
   slug: string;
   active: boolean;
+  cartEnabled: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1853,4 +1864,192 @@ export interface VisitadorDetail {
   relacionesCanal: VisitadorRelacion[];
   relacionesOtras: VisitadorRelacion[];
   warnings: string[];
+}
+
+
+/* ------------------- Carrito local opcional y metas ---------------- */
+
+export type SalesDocType = 'quote' | 'order';
+export type SalesDocStatus = 'draft' | 'sent' | 'confirmed' | 'fulfilled' | 'cancelled';
+
+export interface SalesLine {
+  sku: string;
+  name: string;
+  unit: string;
+  quantity: number;
+  priceUsd: number;
+  totalUsd: number;
+}
+
+export interface SalesDocument {
+  id: string;
+  number: string;
+  type: SalesDocType;
+  status: SalesDocStatus;
+  clientCod: string | null;
+  prospectId: string | null;
+  clientName: string;
+  clientPhone: string;
+  sellerId: string;
+  sellerName: string;
+  date: string;
+  validUntil: string | null;
+  notes: string;
+  lines: SalesLine[];
+  subtotalUsd: number;
+  discountPct: number;
+  totalUsd: number;
+  signatureId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+  source: 'manual' | 'field';
+}
+
+export interface SalesGoal {
+  id: string;
+  period: string;
+  sellerId: string;
+  sellerName: string;
+  salesTargetUsd: number;
+  collectionTargetUsd: number;
+  commissionPct: number;
+  bonusUsd: number;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+}
+
+export interface SalesPerformanceRow {
+  sellerId: string;
+  sellerName: string;
+  roleName: string;
+  period: string;
+  salesTargetUsd: number;
+  salesActualUsd: number;
+  progressPct: number | null;
+  collectionTargetUsd: number;
+  collectionActualUsd: number;
+  collectionProgressPct: number | null;
+  commissionPct: number;
+  bonusUsd: number;
+  commissionEstimateUsd: number;
+  bonusQualified: boolean;
+  base: 'orders' | 'deals';
+  baseLabel: string;
+  wonDealsUsd: number;
+  orderDocsUsd: number;
+  openOrders: number;
+  openQuotes: number;
+  pipelineOpenUsd: number;
+  openDeals: number;
+  visitsMonth: number;
+  paymentsMonthCount: number;
+  rank: number;
+  goalId: string | null;
+  goalNotes: string;
+}
+
+export interface SalesPerformanceResponse {
+  period: string;
+  cartEnabled: boolean;
+  rows: SalesPerformanceRow[];
+}
+
+export interface SellerTodayResponse {
+  today: string;
+  generatedAt: string;
+  seller: { id: string; name: string; roleName: string };
+  activities: {
+    pending: number;
+    overdue: number;
+    today: number;
+    upcoming: Array<CrmActivity & { empresa?: { razon_social?: string } }>;
+  };
+  route: {
+    id: string;
+    title: string;
+    date: string;
+    zone: string;
+    totalStops: number;
+    visitedStops: number;
+    pendingStops: Array<{ id: string; name: string; address: string; zone: string; cod_entidad: string | null }>;
+  } | null;
+  upcomingRoutes: Array<{
+    id: string;
+    title: string;
+    date: string;
+    zone: string;
+    totalStops: number;
+    visitedStops: number;
+  }>;
+  clients: {
+    total: number;
+    atRisk: number;
+    risk: Array<{
+      cod_entidad: string;
+      razon_social: string;
+      zone: string;
+      lastVisitAt: string | null;
+      daysSinceVisit: number | null;
+      creditStatus: CreditState;
+      creditBalanceUsd: number;
+      openDeals: number;
+      priority: number;
+      reason: string;
+    }>;
+  };
+  suggestions: Array<{
+    cod_entidad: string;
+    name: string;
+    zone: string;
+    reason: string;
+    kind: string;
+  }>;
+  goal: SalesPerformanceRow | null;
+  month: {
+    visits: number;
+    effectiveVisits: number;
+    paymentsCount: number;
+    paymentsUsd: number;
+    pipelineOpenUsd: number;
+    openDeals: number;
+  };
+  orders?: {
+    quotesOpen: number;
+    ordersOpen: number;
+    recent: Array<{
+      id: string;
+      number: string;
+      type: SalesDocType;
+      status: SalesDocStatus;
+      clientName: string;
+      date: string;
+      totalUsd: number;
+    }>;
+  };
+}
+
+export interface TimelineEvent {
+  id: string;
+  type: 'deal' | 'activity' | 'visit' | 'payment' | 'quote' | 'order' | 'erp_order' | 'erp_invoice' | 'erp_payment';
+  at: string;
+  title: string;
+  detail: string;
+  link?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface CustomerTimelineResponse {
+  cod_entidad: string;
+  empresa: { cod_entidad: string; razon_social: string; tipo: string | null; estado: string | null; ciudad: string | null };
+  events: TimelineEvent[];
+}
+
+export interface FieldInventoryImportResult {
+  imported: number;
+  updated: number;
+  errors: Array<{ row: number; error: string }>;
+  inventory: InventoryItem[];
 }

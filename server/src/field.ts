@@ -36,7 +36,7 @@ const REASON_MAP = new Map(OUTCOME_REASONS.map((item) => [item.code, item]));
 
 export type StopStatus = 'pendiente' | 'visitado';
 export type ProspectStatus = 'nuevo' | 'convertido' | 'descartado';
-export type AttachmentKind = 'fachada' | 'evidencia' | 'prospecto' | 'audio';
+export type AttachmentKind = 'fachada' | 'evidencia' | 'prospecto' | 'audio' | 'firma';
 
 export interface RouteStop {
   id: string;
@@ -115,6 +115,10 @@ export interface FieldVisit {
   nextStep: string;
   photos: string[];
   voiceNoteId: string | null;
+  signatureId?: string | null;
+  supervisorComment?: string;
+  commentedAt?: string;
+  commentedBy?: string;
   paymentId?: string | null;
   durationSec: number | null;
   geofenceRadiusM: number;
@@ -217,6 +221,7 @@ export interface InventoryItem {
   name: string;
   category: string;
   unit: string;
+  barcode?: string;
   stock: number;
   reserved: number;
   priceUsd: number;
@@ -265,11 +270,12 @@ function seedInventory(): InventoryItem[] {
     ['ACE-15W', 'Aceite de motor 15W-40 1 gal', 'Repuestos', 'caja x 6 und', 54, 6, 34.5],
     ['BAT-12', 'Batería 12V 60Ah', 'Repuestos', 'unidad', 18, 2, 118.0],
   ];
-  return rows.map(([sku, name, category, unit, stock, reserved, priceUsd]) => ({
+  return rows.map(([sku, name, category, unit, stock, reserved, priceUsd], index) => ({
     sku,
     name,
     category,
     unit,
+    barcode: `759000000${String(index + 1).padStart(3, '0')}`,
     stock,
     reserved,
     priceUsd,
@@ -771,7 +777,7 @@ export function saveAttachment(
     throw new HttpError(422, 'El adjunto supera el tamaño máximo permitido (900 KB). Comprime la foto antes de enviarla.');
   }
   const rawKind = String(input.kind ?? 'evidencia');
-  const kind: AttachmentKind = ['fachada', 'evidencia', 'prospecto', 'audio'].includes(rawKind)
+  const kind: AttachmentKind = ['fachada', 'evidencia', 'prospecto', 'audio', 'firma'].includes(rawKind)
     ? (rawKind as AttachmentKind)
     : 'evidencia';
   fs.mkdirSync(FIELD_UPLOADS_DIR, { recursive: true });
@@ -1017,6 +1023,10 @@ export function saveVisit(
     ? [...new Set(input.photos.map((value) => String(value)).filter((value) => /^[A-Za-z0-9_-]{8,80}$/.test(value)))].slice(0, 4)
     : [];
   const voiceNoteId = cleanText(input.voiceNoteId, 80) || null;
+  const signatureId = cleanText(input.signatureId, 80) || null;
+  if (signatureId && !/^[A-Za-z0-9_-]{8,80}$/.test(signatureId)) {
+    throw new HttpError(422, 'Identificador de firma inválido.');
+  }
   const rawPayment = input.payment && typeof input.payment === 'object' ? (input.payment as Record<string, unknown>) : null;
   const paymentId = rawPayment ? (rawPayment.id ? validClientId(rawPayment.id) : newId('pay')) : null;
   const now = new Date().toISOString();
@@ -1038,6 +1048,7 @@ export function saveVisit(
     nextStep: cleanText(input.nextStep, 600),
     photos: photoIds,
     voiceNoteId,
+    signatureId,
     paymentId,
     durationSec: checkout ? Math.max(0, Math.round((Date.parse(checkout.at) - Date.parse(checkin.at)) / 1000)) : null,
     geofenceRadiusM: radiusM,
@@ -1211,6 +1222,7 @@ export function updateInventory(
   }
   if (patch.category !== undefined) item.category = cleanText(patch.category, 80) || item.category;
   if (patch.unit !== undefined) item.unit = cleanText(patch.unit, 60) || item.unit;
+  if (patch.barcode !== undefined) item.barcode = cleanText(patch.barcode, 64) || undefined;
   const num = (value: unknown, label: string, min: number, max: number): number => {
     const parsed = Number(value);
     if (!Number.isFinite(parsed) || parsed < min || parsed > max) throw new HttpError(422, `${label} inválido.`);
@@ -1224,6 +1236,88 @@ export function updateInventory(
   item.updatedBy = actor.name;
   persist();
   return getInventory().find((entry) => entry.sku === item.sku)!;
+}
+
+export function saveInventoryItem(
+  input: Record<string, unknown>,
+  actor: { name: string },
+): InventoryView {
+  const sku = cleanText(input.sku, 40).toUpperCase();
+  if (!/^[A-Z0-9][A-Z0-9._-]{1,39}$/.test(sku)) {
+    throw new HttpError(422, 'SKU inválido (2 a 40 caracteres: letras, números, punto, guion o guion bajo).');
+  }
+  const existing = store.inventory.find((entry) => entry.sku.toUpperCase() === sku);
+  if (existing) {
+    // Si viene de importación o del carrito solo actualizamos los campos enviados.
+    return updateInventory(existing.sku, input, actor);
+  }
+  const name = cleanText(input.name, 120);
+  if (name.length < 2) throw new HttpError(422, 'Nombre de producto inválido.');
+  const num = (value: unknown, label: string, min: number, max: number, fallback: number): number => {
+    if (value === undefined || value === null || value === '') return fallback;
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < min || parsed > max) throw new HttpError(422, `${label} inválido.`);
+    return parsed;
+  };
+  const stock = Math.round(num(input.stock, 'Stock', 0, 10_000_000, 0));
+  const reserved = Math.round(num(input.reserved, 'Reservado', 0, 10_000_000, 0));
+  if (reserved > stock) throw new HttpError(422, 'Lo reservado no puede superar el stock total.');
+  const priceUsd = round2(num(input.priceUsd, 'Precio USD', 0, 1_000_000, 0));
+  const now = new Date().toISOString();
+  const item: InventoryItem = {
+    sku,
+    name,
+    category: cleanText(input.category, 80) || 'General',
+    unit: cleanText(input.unit, 60) || 'unidad',
+    barcode: cleanText(input.barcode, 64) || undefined,
+    stock,
+    reserved,
+    priceUsd,
+    updatedAt: now,
+    updatedBy: actor.name,
+  };
+  store.inventory.push(item);
+  persist();
+  return getInventory().find((entry) => entry.sku === item.sku)!;
+}
+
+export function importInventory(
+  rows: Array<Record<string, unknown>>,
+  actor: { name: string },
+): { imported: number; updated: number; errors: Array<{ row: number; error: string }> } {
+  if (!Array.isArray(rows)) throw new HttpError(422, 'El archivo no contiene filas de productos.');
+  if (rows.length > 2000) throw new HttpError(422, 'Máximo 2.000 productos por importación.');
+  let imported = 0;
+  let updated = 0;
+  const errors: Array<{ row: number; error: string }> = [];
+  rows.forEach((row, index) => {
+    try {
+      const sku = cleanText(row.sku, 40).toUpperCase();
+      const existed = store.inventory.some((entry) => entry.sku.toUpperCase() === sku);
+      saveInventoryItem(row, actor);
+      if (existed) updated += 1;
+      else imported += 1;
+    } catch (error) {
+      errors.push({ row: index + 1, error: error instanceof Error ? error.message : 'Fila inválida' });
+    }
+  });
+  return { imported, updated, errors };
+}
+
+export function addVisitComment(
+  visitId: string,
+  comment: string,
+  actor: { id: string; name: string },
+): FieldVisit {
+  const visit = store.visits.find((entry) => entry.id === visitId);
+  if (!visit) throw new HttpError(404, 'Visita no encontrada.');
+  const text = cleanText(comment, 1000);
+  if (!text) throw new HttpError(422, 'Escribe un comentario de supervisión.');
+  visit.supervisorComment = text;
+  visit.commentedAt = new Date().toISOString();
+  visit.commentedBy = actor.name;
+  persist();
+  return visit;
 }
 
 export function listVisitsForOwner(ownerId: string): FieldVisit[] {

@@ -10,6 +10,7 @@ import {
   Gauge,
   Loader2,
   MapPin,
+  MessageSquare,
   Package,
   RefreshCw,
   Search,
@@ -328,7 +329,8 @@ function VisitEvidence({ visit, photoSrc }: { visit: FieldVisit; photoSrc: (id: 
     .map((id) => ({ id, src: photoSrc(id) }))
     .filter((entry): entry is { id: string; src: string } => Boolean(entry.src));
   const voiceSrc = visit.voiceNoteId ? photoSrc(visit.voiceNoteId) : null;
-  if (!images.length && !voiceSrc) return null;
+  const signatureSrc = visit.signatureId ? photoSrc(visit.signatureId) : null;
+  if (!images.length && !voiceSrc && !signatureSrc) return null;
   return (
     <div className="mt-2 flex flex-wrap items-start gap-2">
       {images.map(({ id, src }) =>
@@ -355,11 +357,79 @@ function VisitEvidence({ visit, photoSrc }: { visit: FieldVisit; photoSrc: (id: 
           </a>
         ),
       )}
+      {signatureSrc && (
+        <a
+          href={signatureSrc}
+          target="_blank"
+          rel="noreferrer"
+          className="block overflow-hidden rounded-md border border-line bg-white p-0.5 transition-colors hover:border-line-bright"
+          title="Abrir firma del cliente"
+        >
+          <img src={signatureSrc} alt={`Firma de ${visit.clientName}`} className="h-14 w-24 object-contain" loading="lazy" />
+        </a>
+      )}
       {voiceSrc && (
         <div className="flex items-center gap-1.5 rounded-md border border-line bg-abyss-900/60 px-2 py-1.5">
           <Volume2 className="h-3.5 w-3.5 shrink-0 text-signal" />
           <audio controls src={voiceSrc} className="h-7 max-w-[170px]" preload="none" />
         </div>
+      )}
+    </div>
+  );
+}
+
+function VisitCommentBox({ visit, engine }: { visit: FieldVisit; engine: FieldEngine }) {
+  const { toast } = useApp();
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState('');
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    if (!text.trim()) {
+      toast('Escribe un comentario de supervisión.', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.patch(`/field/visits/${encodeURIComponent(visit.id)}/comment`, { comment: text.trim() });
+      toast('Comentario guardado y notificado al vendedor.', 'success');
+      setEditing(false);
+      setText('');
+      await engine.refresh();
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="mt-2">
+      {visit.supervisorComment && !editing && (
+        <div className="rounded-md border border-sky-400/30 bg-sky-400/10 px-2.5 py-1.5 text-[10.5px] text-sky-100">
+          <span className="font-semibold">Supervisión ({visit.commentedBy ?? 'supervisor'}):</span> {visit.supervisorComment}
+        </div>
+      )}
+      {editing ? (
+        <div className="mt-1.5 flex flex-wrap items-start gap-1.5">
+          <textarea
+            className="input min-h-[54px] flex-1 text-[11.5px]"
+            placeholder="Comentario o indicación para el vendedor…"
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            maxLength={1000}
+          />
+          <div className="flex gap-1.5">
+            <button type="button" className="btn btn-xs btn-primary" disabled={saving || !engine.online} onClick={() => void save()}>
+              {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Enviar'}
+            </button>
+            <button type="button" className="btn btn-xs btn-ghost" onClick={() => setEditing(false)} disabled={saving}>
+              Cancelar
+            </button>
+          </div>
+        </div>
+      ) : (
+        <button type="button" className="btn btn-xs btn-ghost !px-1.5 text-[10px]" onClick={() => setEditing(true)} disabled={!engine.online}>
+          <MessageSquare className="h-3 w-3" /> {visit.supervisorComment ? 'Editar comentario' : 'Comentar visita'}
+        </button>
       )}
     </div>
   );
@@ -959,6 +1029,7 @@ export function SupervisionTab({
                           <div className="mt-0.5 text-[10.5px] text-mist-500">Próximo paso: {visit.nextStep.slice(0, 140)}</div>
                         )}
                         <VisitEvidence visit={visit} photoSrc={photoSrc} />
+                        <VisitCommentBox visit={visit} engine={engine} />
                       </li>
                     );
                   })}

@@ -17,6 +17,8 @@ import OportunidadesPage from './pages/Oportunidades';
 import RiesgoPage from './pages/Riesgo';
 import ComparadorPage from './pages/Comparador';
 import CrmPage from './pages/Crm';
+import MiDiaPage from './pages/MiDia';
+import PedidosPage from './pages/Pedidos';
 import CampoPage from './pages/Campo';
 import DrogueriaPage from './pages/Drogueria';
 import GerenciaPage from './pages/Gerencia';
@@ -85,8 +87,10 @@ function AuthGate() {
           <Route path="gerencia" element={<RequirePermission permission="crm.view_all"><GerenciaPage /></RequirePermission>} />
           <Route path="riesgo" element={<RequirePermission permission="risk.view"><RiesgoPage /></RequirePermission>} />
           <Route path="comparador" element={<RequirePermission permission="compare.view"><ComparadorPage /></RequirePermission>} />
+          <Route path="mi-dia" element={<RequirePermission permission={['crm.view', 'crm.manage', 'field.view', 'field.manage', 'field.supervise']}><MiDiaPage /></RequirePermission>} />
           <Route path="crm" element={<RequirePermission permission={['crm.view', 'crm.manage']}><CrmPage /></RequirePermission>} />
           <Route path="campo" element={<RequirePermission permission={['field.view', 'field.manage', 'field.supervise']}><CampoPage /></RequirePermission>} />
+          <Route path="pedidos" element={<RequirePermission permission={['field.view', 'field.manage', 'crm.view', 'crm.manage']}><PedidosPage /></RequirePermission>} />
           <Route path="listas" element={<Navigate to="/crm?tab=listas" replace />} />
           <Route path="alertas" element={<RequirePermission permission={['alerts.view', 'alerts.manage']}><AlertasPage /></RequirePermission>} />
           <Route path="envios" element={<RequirePermission permission="shipments.view"><EnviosPage /></RequirePermission>} />

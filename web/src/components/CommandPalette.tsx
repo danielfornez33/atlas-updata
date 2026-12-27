@@ -27,7 +27,7 @@ function normalize(value: string): string {
 
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
-  const { can } = useAuth();
+  const { can, features } = useAuth();
   const canDirectory = can('directory.view');
   const canCompanies = can('companies.view');
   const canShipments = can('shipments.view');
@@ -90,6 +90,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     const tokens = q.split(/\s+/).filter(Boolean);
     const pageItems: PaletteItem[] = PAGES.filter((page) => {
       if (!can(page.permission)) return false;
+      if (page.feature && !features[page.feature]) return false;
       if (!tokens.length) return true;
       const haystack = normalize(`${page.label} ${page.description} ${page.keywords}`);
       return tokens.every((token) => haystack.includes(token));

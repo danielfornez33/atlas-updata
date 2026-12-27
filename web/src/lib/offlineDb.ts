@@ -316,4 +316,6 @@ export const VAULT_KEYS = {
   bootstrap: 'field:bootstrap:v1',
   draftVisit: 'field:draft-visit:v1',
   lastSync: 'field:last-sync:v1',
+  salesDocs: 'sales:documents:v1',
+  sellerToday: 'seller:today:v1',
 } as const;

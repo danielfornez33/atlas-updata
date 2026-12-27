@@ -600,6 +600,15 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
   firma HMAC-SHA256 en `X-Updata-Signature`, reintentos (3) y registro de entregas visible en **Administración → API para apps**.
 - **OpenAPI**: `GET /api/openapi.json` y visor navegable en `GET /api/docs`.
 
+### Pruebas de humo del asistente IA
+
+- `node scripts/ai-smoke.mjs` ejecuta una batería de preguntas contra el BFF (ranking por ciudad, conteos,
+  ventas, clientes, cartera vencida, productos, licencia/créditos, tasas BCV, vencimientos, seguridad y permisos
+  por rol). Usa `UPDATA_API_URL` y credenciales demo por defecto; devuelve código de salida 1 si alguna prueba falla.
+- Tener en cuenta el rate limit de 20 consultas/10 min por usuario al repetir la batería.
+- Durante el desarrollo se validó también el modo local (`AI_MODE=local`) y se ajustaron respuestas para no afirmar
+  que falta información de una ubicación cuando el catálogo local sí la contiene.
+
 ### Sincronización ERP automática y operación
 
 - **Auto-sync**: `ERP_AUTO_SYNC_MINUTES` (0 = desactivado) y `SCHEDULER_TICK_MS` (60 s por defecto). El programador revisa

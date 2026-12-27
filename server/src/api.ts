@@ -21,6 +21,8 @@ import {
   isExplorerEntityType,
   detectCatalogLocations,
   listCatalogAtLocation,
+  getCatalogMarketSummary,
+  listCatalogPharmacies,
   normalizeText as normalizeCatalogText,
   type CatalogEntity,
 } from './catalog.js';
@@ -1790,12 +1792,20 @@ a{color:var(--green)}
     const user = req.user!;
     const tenantId = user.tenantId;
     const tenant = tenants.getTenant(tenantId);
+    const tenantUsers = auth.listUsers(tenantId);
     const wallet = commerce.getWalletSummary(user.id, user.roleId, tenantId);
     const ratesPayload = await rates.getBcvRates(false).catch(() => null);
     const canSeeErp = auth.hasAnyPermission(user, ['crm.view_all']);
     const detectedLocations = question.trim()
       ? await detectCatalogLocations(question, 2).catch(() => [])
       : [];
+    const marketSummary = await getCatalogMarketSummary().catch(() => ({
+      totalEntities: 0,
+      pharmacyEntities: 0,
+      states: 0,
+      cities: 0,
+      topTypes: [] as Array<{ tipo: string; count: number }>,
+    }));
     const context: ai.AiChatContext = {
       organization: {
         id: tenantId,
@@ -1804,6 +1814,8 @@ a{color:var(--green)}
       },
       credits: {
         licenseMaxUsers: wallet.license.maxUsers,
+        licenseActiveUsers: tenantUsers.filter((tenantUser) => tenantUser.active).length,
+        licenseTotalUsers: tenantUsers.length,
         dailyCreditsPerUser: wallet.license.dailyCreditsPerUser,
         usedToday: wallet.credits.usedToday,
         remainingToday: wallet.credits.remainingToday,
@@ -1825,35 +1837,59 @@ a{color:var(--green)}
         scope: 'limited',
         note: 'El rol del usuario no tiene permiso crm.view_all; no se incluyen ventas, cartera, clientes ni inventario.',
       },
+      market: {
+        source: 'catalogo',
+        summary: marketSummary,
+        locations: [],
+      },
     };
-    if (detectedLocations.length) {
-      const locations = await Promise.all(
-        detectedLocations.map(async (location) => {
-          const catalogItems = await listCatalogAtLocation(location).catch(() => [] as CatalogEntity[]);
-          const typeCounts = new Map<string, number>();
-          for (const item of catalogItems) {
-            const tipo = item.tipo?.trim() || 'Sin clasificar';
-            typeCounts.set(tipo, (typeCounts.get(tipo) ?? 0) + 1);
-          }
-          const pharmacyItems = catalogItems.filter((item) => isPharmacyCatalogType(item.tipo));
-          const activity = await fetchLocationPharmacyActivity(pharmacyItems);
-          return {
-            label: location.label,
-            estado: location.estado,
-            ciudad: location.ciudad,
-            totalEntities: catalogItems.length,
-            pharmacyEntities: pharmacyItems.length,
-            countsByType: [...typeCounts.entries()]
-              .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
-              .slice(0, 8)
-              .map(([tipo, count]) => ({ tipo, count })),
-            activityPeriodMonths: LOCATION_ACTIVITY_MONTHS,
-            activityUnavailable: activity.unavailable,
-            topPharmaciesByActivity: activity.items,
-          };
-        }),
-      );
-      context.market = { source: 'catalogo', locations };
+    const marketContext = context.market;
+    if (marketContext) {
+      if (detectedLocations.length) {
+        const locations = await Promise.all(
+          detectedLocations.map(async (location) => {
+            const catalogItems = await listCatalogAtLocation(location).catch(() => [] as CatalogEntity[]);
+            const typeCounts = new Map<string, number>();
+            const typeExamples = new Map<string, string[]>();
+            for (const item of catalogItems) {
+              const tipo = item.tipo?.trim() || 'Sin clasificar';
+              typeCounts.set(tipo, (typeCounts.get(tipo) ?? 0) + 1);
+              const examples = typeExamples.get(tipo) ?? [];
+              if (examples.length < 3 && item.razon_social) examples.push(item.razon_social);
+              typeExamples.set(tipo, examples);
+            }
+            const pharmacyItems = catalogItems.filter((item) => isPharmacyCatalogType(item.tipo));
+            const activity = await fetchLocationPharmacyActivity(pharmacyItems);
+            return {
+              label: location.label,
+              estado: location.estado,
+              ciudad: location.ciudad,
+              totalEntities: catalogItems.length,
+              pharmacyEntities: pharmacyItems.length,
+              countsByType: [...typeCounts.entries()]
+                .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
+                .slice(0, 8)
+                .map(([tipo, count]) => ({ tipo, count, ejemplos: typeExamples.get(tipo) ?? [] })),
+              activityPeriodMonths: LOCATION_ACTIVITY_MONTHS,
+              activityUnavailable: activity.unavailable,
+              topPharmaciesByActivity: activity.items,
+            };
+          }),
+        );
+        marketContext.locations = locations;
+      } else {
+        const normalizedQuestion = normalizeCatalogText(question);
+        const asksNationalPharmacyRanking =
+          /farmacia|droguer|botica/.test(normalizedQuestion) &&
+          /movid|activ|ranking|top|mejor|mas /.test(normalizedQuestion);
+        if (asksNationalPharmacyRanking) {
+          const pharmacyItems = await listCatalogPharmacies().catch(() => [] as CatalogEntity[]);
+          const nationalActivity = await fetchLocationPharmacyActivity(pharmacyItems);
+          marketContext.nationalActivityPeriodMonths = LOCATION_ACTIVITY_MONTHS;
+          marketContext.nationalActivityUnavailable = nationalActivity.unavailable;
+          marketContext.nationalTopPharmaciesByActivity = nationalActivity.items;
+        }
+      }
     }
     if (canSeeErp) {
       const status = erp.getStatus(tenantId);
@@ -1880,10 +1916,13 @@ a{color:var(--green)}
           carteraVencidaUsd: client.carteraVencidaUsd,
           diasSinCompra: client.diasSinCompra,
         })),
-        topProducts: dashboard.topProducts.slice(0, 5).map((product) => ({
+        topProducts: dashboard.topProducts.slice(0, 8).map((product) => ({
+          sku: product.sku,
           producto: product.producto,
+          categoria: product.categoria,
           unidades: product.unidades,
           ingresosUsd: product.ingresosUsd,
+          farmacias: product.farmacias,
         })),
         topSellers: dashboard.sellerRows.slice(0, 5).map((seller) => ({
           nombre: seller.sellerName,
@@ -1951,6 +1990,89 @@ a{color:var(--green)}
       );
       const daysBetweenLocal = (fromDay: string, toDay: string) =>
         Math.max(0, Math.round((Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / 86_400_000));
+      const clientStats = new Map<
+        string,
+        { lastOrder: string | null; pedidosPeriodo: number; unidadesPeriodo: number; ventasPeriodoUsd: number }
+      >();
+      for (const order of snapshot.pedidos) {
+        if (String(order.estado).toLowerCase() === 'anulado') continue;
+        const entry =
+          clientStats.get(order.codigo_cliente) ??
+          { lastOrder: null, pedidosPeriodo: 0, unidadesPeriodo: 0, ventasPeriodoUsd: 0 };
+        if (!entry.lastOrder || order.fecha > entry.lastOrder) entry.lastOrder = order.fecha;
+        if (order.fecha >= from && order.fecha <= today) {
+          entry.pedidosPeriodo += 1;
+          entry.unidadesPeriodo += order.lineas.reduce((sum, line) => sum + line.cantidad, 0);
+          entry.ventasPeriodoUsd = round2(entry.ventasPeriodoUsd + order.total_usd);
+        }
+        clientStats.set(order.codigo_cliente, entry);
+      }
+      const receivables = new Map<string, { total: number; overdue: number }>();
+      for (const item of snapshot.cuentas_por_cobrar) {
+        if (item.saldo_usd <= 0.005) continue;
+        const entry = receivables.get(item.codigo_cliente) ?? { total: 0, overdue: 0 };
+        entry.total = round2(entry.total + item.saldo_usd);
+        if (item.fecha_vencimiento < today) entry.overdue = round2(entry.overdue + item.saldo_usd);
+        receivables.set(item.codigo_cliente, entry);
+      }
+      const baseClientRows = snapshot.cuentas.map((account) => {
+        const stats = clientStats.get(account.codigo);
+        const debt = receivables.get(account.codigo);
+        const lastOrder = stats?.lastOrder ?? null;
+        return {
+          codigo: account.codigo,
+          nombre: account.nombre,
+          estado: account.estado,
+          ciudad: account.ciudad,
+          zona: account.zona,
+          vendedor: account.vendedor_nombre,
+          activo: account.activo,
+          creditoLimiteUsd: account.credito_limite_usd,
+          pedidosPeriodo: stats?.pedidosPeriodo ?? 0,
+          unidadesPeriodo: stats?.unidadesPeriodo ?? 0,
+          ventasPeriodoUsd: stats?.ventasPeriodoUsd ?? 0,
+          ultimoPedido: lastOrder,
+          diasSinCompra: lastOrder ? daysBetweenLocal(lastOrder, today) : null,
+          carteraTotalUsd: debt?.total ?? 0,
+          carteraVencidaUsd: debt?.overdue ?? 0,
+        };
+      });
+      context.erp.overdueClients = baseClientRows
+        .filter((row) => row.carteraVencidaUsd > 0.005)
+        .sort((a, b) => b.carteraVencidaUsd - a.carteraVencidaUsd || a.nombre.localeCompare(b.nombre, 'es'))
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          ciudad: row.ciudad,
+          estado: row.estado,
+          vendedor: row.vendedor,
+          carteraVencidaUsd: row.carteraVencidaUsd,
+          carteraTotalUsd: row.carteraTotalUsd,
+          ventasPeriodoUsd: row.ventasPeriodoUsd,
+          pedidosPeriodo: row.pedidosPeriodo,
+          diasSinCompra: row.diasSinCompra,
+          ultimoPedido: row.ultimoPedido,
+        }));
+      context.erp.inactiveClients = baseClientRows
+        .filter((row) => row.activo && row.diasSinCompra !== null && row.diasSinCompra > 30)
+        .sort((a, b) => (b.diasSinCompra ?? 0) - (a.diasSinCompra ?? 0) || a.nombre.localeCompare(b.nombre, 'es'))
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          ciudad: row.ciudad,
+          estado: row.estado,
+          vendedor: row.vendedor,
+          carteraVencidaUsd: row.carteraVencidaUsd,
+          carteraTotalUsd: row.carteraTotalUsd,
+          ventasPeriodoUsd: row.ventasPeriodoUsd,
+          pedidosPeriodo: row.pedidosPeriodo,
+          diasSinCompra: row.diasSinCompra,
+          ultimoPedido: row.ultimoPedido,
+        }));
 
       if (tokens.length > 0) {
         const matchedClients = snapshot.cuentas
@@ -2010,31 +2132,6 @@ a{color:var(--green)}
       }
 
       if (detectedLocations.length) {
-        const clientStats = new Map<
-          string,
-          { lastOrder: string | null; pedidosPeriodo: number; unidadesPeriodo: number; ventasPeriodoUsd: number }
-        >();
-        for (const order of snapshot.pedidos) {
-          if (String(order.estado).toLowerCase() === 'anulado') continue;
-          const entry =
-            clientStats.get(order.codigo_cliente) ??
-            { lastOrder: null, pedidosPeriodo: 0, unidadesPeriodo: 0, ventasPeriodoUsd: 0 };
-          if (!entry.lastOrder || order.fecha > entry.lastOrder) entry.lastOrder = order.fecha;
-          if (order.fecha >= from && order.fecha <= today) {
-            entry.pedidosPeriodo += 1;
-            entry.unidadesPeriodo += order.lineas.reduce((sum, line) => sum + line.cantidad, 0);
-            entry.ventasPeriodoUsd = round2(entry.ventasPeriodoUsd + order.total_usd);
-          }
-          clientStats.set(order.codigo_cliente, entry);
-        }
-        const receivables = new Map<string, { total: number; overdue: number }>();
-        for (const item of snapshot.cuentas_por_cobrar) {
-          if (item.saldo_usd <= 0.005) continue;
-          const entry = receivables.get(item.codigo_cliente) ?? { total: 0, overdue: 0 };
-          entry.total = round2(entry.total + item.saldo_usd);
-          if (item.fecha_vencimiento < today) entry.overdue = round2(entry.overdue + item.saldo_usd);
-          receivables.set(item.codigo_cliente, entry);
-        }
         context.erp.locationClients = detectedLocations.map((location) => {
           const estadoNorm = normalize(location.estado);
           const ciudadNorm = location.ciudad ? normalize(location.ciudad) : null;
@@ -2043,27 +2140,11 @@ a{color:var(--green)}
               normalize(account.estado) === estadoNorm &&
               (ciudadNorm === null || normalize(account.ciudad) === ciudadNorm),
           );
-          const rows = accounts.map((account) => {
-            const stats = clientStats.get(account.codigo);
-            const debt = receivables.get(account.codigo);
-            const lastOrder = stats?.lastOrder ?? null;
-            return {
-              codigo: account.codigo,
-              nombre: account.nombre,
-              estado: account.estado,
-              ciudad: account.ciudad,
-              zona: account.zona,
-              vendedor: account.vendedor_nombre,
-              activo: account.activo,
-              pedidosPeriodo: stats?.pedidosPeriodo ?? 0,
-              unidadesPeriodo: stats?.unidadesPeriodo ?? 0,
-              ventasPeriodoUsd: stats?.ventasPeriodoUsd ?? 0,
-              ultimoPedido: lastOrder,
-              diasSinCompra: lastOrder ? daysBetweenLocal(lastOrder, today) : null,
-              carteraTotalUsd: debt?.total ?? 0,
-              carteraVencidaUsd: debt?.overdue ?? 0,
-            };
-          });
+          const rows = baseClientRows.filter(
+            (row) =>
+              normalize(row.estado) === estadoNorm &&
+              (ciudadNorm === null || normalize(row.ciudad) === ciudadNorm),
+          );
           const topClientes = rows
             .slice()
             .sort(

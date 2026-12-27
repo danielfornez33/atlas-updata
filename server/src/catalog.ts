@@ -550,6 +550,57 @@ export async function listCatalogAtLocation(location: CatalogLocationMatch): Pro
   );
 }
 
+export interface CatalogMarketSummary {
+  totalEntities: number;
+  pharmacyEntities: number;
+  states: number;
+  cities: number;
+  topTypes: Array<{ tipo: string; count: number }>;
+}
+
+let marketSummaryCache: { fetchedAt: string; summary: CatalogMarketSummary } | null = null;
+
+function isPharmacyTypeValue(tipo: unknown): boolean {
+  return /farmacia|droguer|botica/.test(placeNorm(tipo));
+}
+
+export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
+  const catalog = await ensureCatalog();
+  if (marketSummaryCache && marketSummaryCache.fetchedAt === catalog.fetchedAt) return marketSummaryCache.summary;
+  const states = new Set<string>();
+  const cities = new Set<string>();
+  const typeCounts = new Map<string, number>();
+  let pharmacyEntities = 0;
+  for (const item of catalog.items) {
+    const tipo = item.tipo?.trim() || 'Sin clasificar';
+    typeCounts.set(tipo, (typeCounts.get(tipo) ?? 0) + 1);
+    if (isPharmacyTypeValue(tipo)) pharmacyEntities += 1;
+    const estado = item.estado?.trim();
+    if (estado && estado !== 'Sin estado') {
+      states.add(placeNorm(estado));
+      const ciudad = item.ciudad?.trim();
+      if (ciudad && ciudad !== 'Sin ciudad') cities.add(`${placeNorm(estado)}|${placeNorm(ciudad)}`);
+    }
+  }
+  const summary: CatalogMarketSummary = {
+    totalEntities: catalog.items.length,
+    pharmacyEntities,
+    states: states.size,
+    cities: cities.size,
+    topTypes: [...typeCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
+      .slice(0, 8)
+      .map(([tipo, count]) => ({ tipo, count })),
+  };
+  marketSummaryCache = { fetchedAt: catalog.fetchedAt, summary };
+  return summary;
+}
+
+export async function listCatalogPharmacies(): Promise<CatalogEntity[]> {
+  const catalog = await ensureCatalog();
+  return catalog.items.filter((item) => isPharmacyTypeValue(item.tipo));
+}
+
 export async function lookupCodes(codes: string[]): Promise<CatalogEntity[]> {
   const catalog = await ensureCatalog();
   const result: CatalogEntity[] = [];

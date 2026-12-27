@@ -173,6 +173,65 @@ async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
   }
 }
 
+async function fetchMarketEntityActivity(codes: string[]): Promise<{
+  destino: Map<string, ai.AiMarketPharmacy>;
+  origen: Map<string, ai.AiMarketPharmacy>;
+}> {
+  const destino = new Map<string, ai.AiMarketPharmacy>();
+  const origen = new Map<string, ai.AiMarketPharmacy>();
+  if (!codes.length || !isKeyConfigured()) return { destino, origen };
+  if (Date.now() - locationActivityLastFailureAt < 60_000) return { destino, origen };
+  try {
+    const fetchRole = async (rol: 'DESTINO' | 'ORIGEN') => {
+      const raw = await withTimeout(
+        cachedGet<{ items?: Array<Record<string, unknown>> }>(
+          'analytics/advanced/scores',
+          { rol, meses: LOCATION_ACTIVITY_MONTHS, limite: Math.max(1, codes.length), cod_sicms: codes },
+          TTL.analytics,
+        ),
+        3_500,
+      );
+      const localized = localizePayload(raw);
+      return Array.isArray((localized as { items?: unknown })?.items)
+        ? ((localized as { items: unknown[] }).items as Array<Record<string, unknown>>)
+        : [];
+    };
+    const [destRows, origRows] = await Promise.all([fetchRole('DESTINO'), fetchRole('ORIGEN')]);
+    const num = (value: unknown): number => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const toRecord = (row: Record<string, unknown>): ai.AiMarketPharmacy | null => {
+      const codigo = String(row.cod_entidad ?? row.cod_sicm ?? '');
+      if (!codigo) return null;
+      return {
+        codigo,
+        nombre: String(row.razon_social ?? ''),
+        tipo: String(row.tipo ?? ''),
+        score: Math.round(num(row.score) * 100) / 100,
+        tier: String(row.tier ?? ''),
+        envios: num(row.total_envios ?? row.envios ?? row.total_guias ?? row.guias),
+        unidades: num(row.total_unidades ?? row.unidades),
+        contrapartes: num(row.contrapartes),
+        meses: num(row.meses),
+        ultima: typeof row.ultima === 'string' ? row.ultima.slice(0, 10) : null,
+      };
+    };
+    for (const row of destRows) {
+      const record = toRecord(row);
+      if (record) destino.set(record.codigo, record);
+    }
+    for (const row of origRows) {
+      const record = toRecord(row);
+      if (record) origen.set(record.codigo, record);
+    }
+    locationActivityLastFailureAt = 0;
+  } catch {
+    locationActivityLastFailureAt = Date.now();
+  }
+  return { destino, origen };
+}
+
 /**
  * Resuelve el tenant activo para una petición administrativa.
  * - Un usuario normal solo puede operar sobre su propia organización.
@@ -2206,6 +2265,87 @@ a{color:var(--green)}
             topProductos,
           };
         });
+      }
+    }
+    if (marketContext && !(context.erp.matchedClients?.length ?? 0) && !(context.erp.matchedProducts?.length ?? 0)) {
+      const entityStopWords = new Set([
+        'farmacia', 'farmacias', 'drogueria', 'droguerias', 'botica', 'boticas', 'cliente', 'clientes',
+        'producto', 'productos', 'venta', 'ventas', 'vende', 'venden', 'vendido', 'vendedor', 'vendedores',
+        'cartera', 'vencida', 'vencido', 'credito', 'creditos', 'licencia', 'usuarios', 'usuario',
+        'activo', 'activos', 'activa', 'activas', 'riesgo', 'movida', 'movido', 'movidas', 'movidos', 'mejor', 'mejores', 'principal', 'principales',
+        'top', 'total', 'general', 'resumen', 'datos', 'sabes', 'cuentame', 'hablame', 'dime', 'muestra',
+        'muestrame', 'informacion', 'sobre', 'para', 'esta', 'estan', 'como', 'cual', 'cuales', 'quien',
+        'quienes', 'donde', 'cuando', 'cuanto', 'cuanta', 'cuantos', 'cuantas', 'hay', 'tiene', 'tienen',
+        'tengo', 'tenemos', 'puedes', 'puede', 'ayuda', 'hola', 'gracias', 'favor', 'por', 'que', 'con',
+        'sin', 'del', 'las', 'los', 'una', 'unos', 'unas', 'sus', 'mis', 'mi', 'nuestra', 'nuestro',
+        'nuestras', 'nuestros', 'comercial', 'comerciales', 'nacional', 'nacionales', 'venezuela', 'pais',
+        'mercado', 'directorio', 'analisis', 'analitica', 'periodo', 'mes', 'meses', 'hoy', 'ayer', 'semana',
+        'ano', 'debe', 'deben', 'compra', 'compran', 'vendi', 'vendido', 'cuanto', 'cuantos',
+      ]);
+      const locationWords = new Set(
+        detectedLocations
+          .flatMap((location) => [location.estado, location.ciudad ?? ''])
+          .flatMap((value) => normalizeCatalogText(value).replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/))
+          .filter(Boolean),
+      );
+      const entityTokens = [
+        ...new Set(
+          normalizeCatalogText(question)
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim()
+            .split(/\s+/)
+            .filter(
+            (token) =>
+              (token.length >= 3 ||
+                (token.length === 2 &&
+                  !['de', 'la', 'el', 'en', 'un', 'mi', 'tu', 'su', 'al', 'lo', 'es', 'ha', 'si', 'no', 'se', 'te', 'me', 'le', 'va', 'ir'].includes(token))) &&
+              !entityStopWords.has(token) &&
+              !locationWords.has(token),
+          ),
+        ),
+      ];
+      if (entityTokens.length) {
+        const candidates: CatalogEntity[] = [];
+        const seen = new Set<string>();
+        const rawWords = normalizeCatalogText(question).replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/);
+        const typeHint = rawWords.find((word) =>
+          ['farmacia', 'farmacias', 'drogueria', 'droguerias', 'botica', 'boticas', 'clinica', 'clinicas', 'hospital', 'laboratorio', 'distribuidor', 'distribuidora', 'centro'].includes(word),
+        );
+        const primaryQuery = typeHint ? `${typeHint.replace(/s$/, '')} ${entityTokens.join(' ')}` : entityTokens.join(' ');
+        const queries = [
+          ...new Set([
+            primaryQuery,
+            entityTokens.join(' '),
+            ...entityTokens.slice().sort((a, b) => b.length - a.length),
+          ]),
+        ];
+        for (const query of queries) {
+          const response = await searchCatalog({ q: query, pageSize: 5, rank: true }).catch(() => null);
+          for (const item of response?.items ?? []) {
+            if (!item?.cod_sicm || seen.has(item.cod_sicm)) continue;
+            seen.add(item.cod_sicm);
+            candidates.push(item);
+            if (candidates.length >= 2) break;
+          }
+          if (candidates.length >= 2) break;
+        }
+        if (candidates.length) {
+          const entityScore = (entity: CatalogEntity): number => {
+            const name = normalizeCatalogText(entity.razon_social);
+            return entityTokens.reduce((score, token) => score + (name.includes(token) ? token.length * token.length : 0), 0);
+          };
+          candidates.sort((a, b) => entityScore(b) - entityScore(a));
+          const activity = await fetchMarketEntityActivity(candidates.map((item) => item.cod_sicm));
+          marketContext.entities = candidates.map((entity) => ({
+            codigo: entity.cod_sicm,
+            nombre: entity.razon_social,
+            tipo: entity.tipo ?? '',
+            estado: entity.estado ?? '',
+            ciudad: entity.ciudad ?? '',
+            actividadDestino: activity.destino.get(entity.cod_sicm) ?? null,
+            actividadOrigen: activity.origen.get(entity.cod_sicm) ?? null,
+          }));
+        }
       }
     }
     return { context, canSeeErp };

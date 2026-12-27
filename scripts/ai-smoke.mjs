@@ -122,6 +122,11 @@ const ADMIN_CASES = [
     ok: (a) => /(no tengo|no hay|sin datos)/i.test(a) && /(horario|tiempo real)/i.test(a),
     label: 'sin inventar horarios en tiempo real',
   },
+  {
+    q: '¿Qué sabes de FARMACIA ROJAS C.A.?',
+    ok: (a) => /FARMACIA ROJAS/i.test(a) && /(env[ií]os|unidades|Valencia|actividad)/i.test(a),
+    label: 'ficha de entidad del catálogo por nombre',
+  },
 ];
 
 let failures = 0;

@@ -121,12 +121,13 @@ function isPharmacyCatalogType(tipo: string | null | undefined): boolean {
 /** Ranking de actividad de farmacias de una ubicación usando la analítica de scores (si está disponible). */
 async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
   items: ai.AiMarketPharmacy[];
+  byType: Array<{ tipo: string; items: ai.AiMarketPharmacy[] }>;
   unavailable: boolean;
 }> {
-  if (!items.length) return { items: [], unavailable: false };
+  if (!items.length) return { items: [], byType: [], unavailable: false };
   const byCode = new Map(items.map((item) => [item.cod_sicm, item] as const).filter(([code]) => Boolean(code)));
-  if (!byCode.size || !isKeyConfigured()) return { items: [], unavailable: true };
-  if (Date.now() - locationActivityLastFailureAt < 60_000) return { items: [], unavailable: true };
+  if (!byCode.size || !isKeyConfigured()) return { items: [], byType: [], unavailable: true };
+  if (Date.now() - locationActivityLastFailureAt < 60_000) return { items: [], byType: [], unavailable: true };
   try {
     const raw = await withTimeout(
       cachedGet<{ items?: Array<Record<string, unknown>> }>(
@@ -163,13 +164,22 @@ async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
         };
       })
       .filter((item): item is ai.AiMarketPharmacy => item !== null)
-      .sort((a, b) => b.envios - a.envios || b.score - a.score || a.nombre.localeCompare(b.nombre, 'es'))
-      .slice(0, 5);
+      .sort((a, b) => b.envios - a.envios || b.score - a.score || a.nombre.localeCompare(b.nombre, 'es'));
+    const byTypeMap = new Map<string, ai.AiMarketPharmacy[]>();
+    for (const item of matches) {
+      const list = byTypeMap.get(item.tipo || 'Sin tipo') ?? [];
+      if (list.length < 3) list.push(item);
+      byTypeMap.set(item.tipo || 'Sin tipo', list);
+    }
     locationActivityLastFailureAt = 0;
-    return { items: matches, unavailable: matches.length === 0 };
+    return {
+      items: matches.slice(0, 5),
+      byType: [...byTypeMap.entries()].map(([tipo, list]) => ({ tipo, items: list })),
+      unavailable: matches.length === 0,
+    };
   } catch {
     locationActivityLastFailureAt = Date.now();
-    return { items: [], unavailable: true };
+    return { items: [], byType: [], unavailable: true };
   }
 }
 
@@ -1888,6 +1898,7 @@ a{color:var(--green)}
       states: 0,
       cities: 0,
       topTypes: [] as Array<{ tipo: string; count: number }>,
+      topStatesByPharmacies: [] as Array<{ estado: string; farmacias: number; totalEntidades: number }>,
     }));
     const context: ai.AiChatContext = {
       organization: {
@@ -1956,6 +1967,7 @@ a{color:var(--green)}
               activityPeriodMonths: LOCATION_ACTIVITY_MONTHS,
               activityUnavailable: activity.unavailable,
               topPharmaciesByActivity: activity.items,
+              topPharmaciesByType: activity.byType.slice(0, 8),
             };
           }),
         );
@@ -1964,7 +1976,8 @@ a{color:var(--green)}
         const normalizedQuestion = normalizeCatalogText(question);
         const asksNationalPharmacyRanking =
           /farmacia|droguer|botica/.test(normalizedQuestion) &&
-          /movid|activ|ranking|top|mejor|mas /.test(normalizedQuestion);
+          /movid|mas activ|ranking|top farmacia|mejor farmacia/.test(normalizedQuestion) &&
+          !/estado con mas|que estado tiene mas/.test(normalizedQuestion);
         if (asksNationalPharmacyRanking) {
           const pharmacyItems = await listCatalogPharmacies().catch(() => [] as CatalogEntity[]);
           const nationalActivity = await fetchLocationPharmacyActivity(pharmacyItems);
@@ -2013,6 +2026,19 @@ a{color:var(--green)}
           pedidos: seller.pedidos,
           carteraVencidaUsd: seller.carteraVencidaUsd,
         })),
+        topZones: dashboard.zoneRows.slice(0, 8),
+        aging: dashboard.aging,
+        topStock: dashboard.inventory.items
+          .slice()
+          .sort((a, b) => b.disponible - a.disponible || a.producto.localeCompare(b.producto, 'es'))
+          .slice(0, 8)
+          .map((item) => ({
+            sku: item.sku,
+            producto: item.producto,
+            disponible: item.disponible,
+            minimo: item.minimo,
+            stockBajo: item.stockBajo,
+          })),
         lowStock: dashboard.inventory.items
           .filter((item) => item.stockBajo)
           .slice(0, 6)
@@ -2073,6 +2099,47 @@ a{color:var(--green)}
       );
       const daysBetweenLocal = (fromDay: string, toDay: string) =>
         Math.max(0, Math.round((Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / 86_400_000));
+      const productsBySku = new Map(snapshot.productos.map((product) => [product.sku, product]));
+      const accountByCode = new Map(snapshot.cuentas.map((account) => [account.codigo, account]));
+      const categoryStats = new Map<string, { categoria: string; unidades: number; ingresosUsd: number }>();
+      const laboratoryStats = new Map<string, { laboratorio: string; unidades: number; ingresosUsd: number }>();
+      const stateStats = new Map<string, { estado: string; ventasUsd: number; pedidos: number; clients: Set<string> }>();
+      for (const order of validOrders) {
+        const account = accountByCode.get(order.codigo_cliente);
+        const estado = account?.estado?.trim() || 'Sin estado';
+        const stateEntry = stateStats.get(estado) ?? { estado, ventasUsd: 0, pedidos: 0, clients: new Set<string>() };
+        stateEntry.ventasUsd = round2(stateEntry.ventasUsd + order.total_usd);
+        stateEntry.pedidos += 1;
+        stateEntry.clients.add(order.codigo_cliente);
+        stateStats.set(estado, stateEntry);
+        for (const line of order.lineas) {
+          const product = productsBySku.get(line.sku);
+          const category = product?.categoria?.trim() || 'General';
+          const categoryEntry = categoryStats.get(category) ?? { categoria: category, unidades: 0, ingresosUsd: 0 };
+          categoryEntry.unidades += line.cantidad;
+          categoryEntry.ingresosUsd = round2(categoryEntry.ingresosUsd + line.total_usd);
+          categoryStats.set(category, categoryEntry);
+          const laboratory = product?.laboratorio?.trim() || 'Sin laboratorio';
+          const labEntry = laboratoryStats.get(laboratory) ?? { laboratorio: laboratory, unidades: 0, ingresosUsd: 0 };
+          labEntry.unidades += line.cantidad;
+          labEntry.ingresosUsd = round2(labEntry.ingresosUsd + line.total_usd);
+          laboratoryStats.set(laboratory, labEntry);
+        }
+      }
+      context.erp.topCategories = [...categoryStats.values()].sort(
+        (a, b) => b.ingresosUsd - a.ingresosUsd || b.unidades - a.unidades || a.categoria.localeCompare(b.categoria, 'es'),
+      );
+      context.erp.topLaboratories = [...laboratoryStats.values()].sort(
+        (a, b) => b.ingresosUsd - a.ingresosUsd || b.unidades - a.unidades || a.laboratorio.localeCompare(b.laboratorio, 'es'),
+      );
+      context.erp.topStates = [...stateStats.values()]
+        .map((entry) => ({
+          estado: entry.estado,
+          ventasUsd: entry.ventasUsd,
+          pedidos: entry.pedidos,
+          clientesActivos: entry.clients.size,
+        }))
+        .sort((a, b) => b.ventasUsd - a.ventasUsd || b.pedidos - a.pedidos || a.estado.localeCompare(b.estado, 'es'));
       const clientStats = new Map<
         string,
         { lastOrder: string | null; pedidosPeriodo: number; unidadesPeriodo: number; ventasPeriodoUsd: number }
@@ -2114,6 +2181,9 @@ a{color:var(--green)}
           pedidosPeriodo: stats?.pedidosPeriodo ?? 0,
           unidadesPeriodo: stats?.unidadesPeriodo ?? 0,
           ventasPeriodoUsd: stats?.ventasPeriodoUsd ?? 0,
+          ticketPromedioUsd: stats?.pedidosPeriodo
+            ? round2((stats.ventasPeriodoUsd ?? 0) / stats.pedidosPeriodo)
+            : 0,
           ultimoPedido: lastOrder,
           diasSinCompra: lastOrder ? daysBetweenLocal(lastOrder, today) : null,
           carteraTotalUsd: debt?.total ?? 0,
@@ -2179,6 +2249,9 @@ a{color:var(--green)}
               creditoLimiteUsd: account.credito_limite_usd,
               ventasPeriodoUsd: round2(accountOrders.reduce((sum, order) => sum + order.total_usd, 0)),
               pedidosPeriodo: accountOrders.length,
+              ticketPromedioUsd: accountOrders.length
+                ? round2(accountOrders.reduce((sum, order) => sum + order.total_usd, 0) / accountOrders.length)
+                : 0,
               ultimoPedido: lastOrder,
               diasSinCompra: lastOrder ? daysBetweenLocal(lastOrder, today) : null,
               carteraTotalUsd: round2(openReceivables.reduce((sum, item) => sum + item.saldo_usd, 0)),
@@ -2272,15 +2345,24 @@ a{color:var(--green)}
         'farmacia', 'farmacias', 'drogueria', 'droguerias', 'botica', 'boticas', 'cliente', 'clientes',
         'producto', 'productos', 'venta', 'ventas', 'vende', 'venden', 'vendido', 'vendedor', 'vendedores',
         'cartera', 'vencida', 'vencido', 'credito', 'creditos', 'licencia', 'usuarios', 'usuario',
-        'activo', 'activos', 'activa', 'activas', 'riesgo', 'movida', 'movido', 'movidas', 'movidos', 'mejor', 'mejores', 'principal', 'principales',
-        'top', 'total', 'general', 'resumen', 'datos', 'sabes', 'cuentame', 'hablame', 'dime', 'muestra',
-        'muestrame', 'informacion', 'sobre', 'para', 'esta', 'estan', 'como', 'cual', 'cuales', 'quien',
-        'quienes', 'donde', 'cuando', 'cuanto', 'cuanta', 'cuantos', 'cuantas', 'hay', 'tiene', 'tienen',
-        'tengo', 'tenemos', 'puedes', 'puede', 'ayuda', 'hola', 'gracias', 'favor', 'por', 'que', 'con',
-        'sin', 'del', 'las', 'los', 'una', 'unos', 'unas', 'sus', 'mis', 'mi', 'nuestra', 'nuestro',
-        'nuestras', 'nuestros', 'comercial', 'comerciales', 'nacional', 'nacionales', 'venezuela', 'pais',
-        'mercado', 'directorio', 'analisis', 'analitica', 'periodo', 'mes', 'meses', 'hoy', 'ayer', 'semana',
-        'ano', 'debe', 'deben', 'compra', 'compran', 'vendi', 'vendido', 'cuanto', 'cuantos',
+        'activo', 'activos', 'activa', 'activas', 'riesgo', 'movida', 'movido', 'movidas', 'movidos',
+        'mejor', 'mejores', 'principal', 'principales', 'top', 'total', 'general', 'resumen', 'datos',
+        'sabes', 'cuentame', 'hablame', 'dime', 'muestra', 'muestrame', 'informacion', 'sobre', 'para',
+        'esta', 'estan', 'como', 'cual', 'cuales', 'quien', 'quienes', 'donde', 'cuando', 'cuanto', 'cuanta',
+        'cuantos', 'cuantas', 'hay', 'tiene', 'tienen', 'tengo', 'tenemos', 'puedes', 'puede', 'ayuda',
+        'hola', 'gracias', 'favor', 'por', 'que', 'con', 'sin', 'del', 'las', 'los', 'una', 'unos', 'unas',
+        'sus', 'mis', 'mi', 'nuestra', 'nuestro', 'nuestras', 'nuestros', 'comercial', 'comerciales',
+        'nacional', 'nacionales', 'venezuela', 'pais', 'mercado', 'directorio', 'analisis', 'analitica',
+        'periodo', 'mes', 'meses', 'hoy', 'ayer', 'semana', 'ano', 'debe', 'deben', 'compra', 'compran',
+        'vendi', 'telefono', 'direccion', 'contacto', 'email', 'correo', 'whatsapp', 'celular', 'numero',
+        'queda', 'ubicada', 'ubicado', 'ubicacion', 'compara', 'comparar', 'comparacion', 'diferencia',
+        'versus', 'contra', 'indica', 'indique', 'informacion', 'zona', 'zonas', 'estado', 'estados',
+        'categoria', 'categorias', 'laboratorio', 'laboratorios', 'aging', 'antiguedad', 'inventario',
+        'ticket', 'promedio', 'factura', 'facturas', 'pedido', 'pedidos', 'ranking', 'riesgo', 'cartera',
+      ]);
+      const smallStopWords = new Set([
+        'de', 'la', 'el', 'en', 'un', 'mi', 'tu', 'su', 'al', 'lo', 'es', 'ha', 'si', 'no', 'se', 'te',
+        'me', 'le', 'va', 'ir', 'del', 'las', 'los', 'una', 'con', 'sin', 'por', 'que', 'como',
       ]);
       const locationWords = new Set(
         detectedLocations
@@ -2288,64 +2370,88 @@ a{color:var(--green)}
           .flatMap((value) => normalizeCatalogText(value).replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/))
           .filter(Boolean),
       );
-      const entityTokens = [
+      const extractEntityTokens = (text: string): string[] => [
         ...new Set(
-          normalizeCatalogText(question)
+          normalizeCatalogText(text)
             .replace(/[^a-z0-9]+/g, ' ')
             .trim()
             .split(/\s+/)
             .filter(
-            (token) =>
-              (token.length >= 3 ||
-                (token.length === 2 &&
-                  !['de', 'la', 'el', 'en', 'un', 'mi', 'tu', 'su', 'al', 'lo', 'es', 'ha', 'si', 'no', 'se', 'te', 'me', 'le', 'va', 'ir'].includes(token))) &&
-              !entityStopWords.has(token) &&
-              !locationWords.has(token),
-          ),
+              (token) =>
+                (token.length >= 3 || (token.length === 2 && !smallStopWords.has(token))) &&
+                !entityStopWords.has(token) &&
+                !locationWords.has(token),
+            ),
         ),
       ];
-      if (entityTokens.length) {
-        const candidates: CatalogEntity[] = [];
-        const seen = new Set<string>();
-        const rawWords = normalizeCatalogText(question).replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/);
+      const allEntityTokens = extractEntityTokens(question);
+      const rawParts = question
+        .split(/\s+(?:y|e|vs\.?|versus|contra|comparado con|comparada con)\s+|[,;]/i)
+        .map((part) => part.trim())
+        .filter((part) => part.length >= 3 && extractEntityTokens(part).length > 0);
+      const searchParts = rawParts.length > 1 ? rawParts : [question];
+      const maxCandidates = searchParts.length > 1 ? 4 : 2;
+      const normalizedEntityQuestion = normalizeCatalogText(question);
+      const hasEntityProfilePattern =
+        /como va|que sabes|informacion|telefono|direccion|contacto|email|correo|hablame|cuentame|quien es|donde queda|donde esta|ubicacion|compara|comparar| vs | versus | contra /.test(
+          normalizedEntityQuestion,
+        );
+      const hasMetricIntent =
+        /venta|vende|venden|vendido|vendida|zona|estado|categoria|laboratorio|aging|antiguedad|stock|inventario|producto|cliente|cartera|factura|pedido|ticket|riesgo|credito|licencia|usuario|cuantos|cuantas|cuanto|movida|movido|ranking|top|mejor|promedio|gasto|ingreso/.test(
+          normalizedEntityQuestion,
+        );
+      const allowEntityLookup =
+        hasEntityProfilePattern || (!hasMetricIntent && question.trim().split(/\s+/).filter(Boolean).length <= 6);
+      const candidates: CatalogEntity[] = [];
+      const seen = new Set<string>();
+      if (!allowEntityLookup) {
+        searchParts.length = 0;
+      }
+      for (const part of searchParts) {
+        const entityTokens = extractEntityTokens(part);
+        if (!entityTokens.length) continue;
+        const rawWords = normalizeCatalogText(part).replace(/[^a-z0-9]+/g, ' ').trim().split(/\s+/);
         const typeHint = rawWords.find((word) =>
           ['farmacia', 'farmacias', 'drogueria', 'droguerias', 'botica', 'boticas', 'clinica', 'clinicas', 'hospital', 'laboratorio', 'distribuidor', 'distribuidora', 'centro'].includes(word),
         );
         const primaryQuery = typeHint ? `${typeHint.replace(/s$/, '')} ${entityTokens.join(' ')}` : entityTokens.join(' ');
         const queries = [
-          ...new Set([
-            primaryQuery,
-            entityTokens.join(' '),
-            ...entityTokens.slice().sort((a, b) => b.length - a.length),
-          ]),
+          ...new Set([primaryQuery, entityTokens.join(' '), ...entityTokens.slice().sort((a, b) => b.length - a.length)]),
         ];
+        let addedForPart = 0;
+        const perPartLimit = searchParts.length > 1 ? 1 : 2;
         for (const query of queries) {
           const response = await searchCatalog({ q: query, pageSize: 5, rank: true }).catch(() => null);
           for (const item of response?.items ?? []) {
             if (!item?.cod_sicm || seen.has(item.cod_sicm)) continue;
             seen.add(item.cod_sicm);
             candidates.push(item);
-            if (candidates.length >= 2) break;
+            addedForPart += 1;
+            if (addedForPart >= perPartLimit || candidates.length >= maxCandidates) break;
           }
-          if (candidates.length >= 2) break;
+          if (addedForPart >= perPartLimit || candidates.length >= maxCandidates) break;
         }
-        if (candidates.length) {
-          const entityScore = (entity: CatalogEntity): number => {
-            const name = normalizeCatalogText(entity.razon_social);
-            return entityTokens.reduce((score, token) => score + (name.includes(token) ? token.length * token.length : 0), 0);
-          };
-          candidates.sort((a, b) => entityScore(b) - entityScore(a));
-          const activity = await fetchMarketEntityActivity(candidates.map((item) => item.cod_sicm));
-          marketContext.entities = candidates.map((entity) => ({
-            codigo: entity.cod_sicm,
-            nombre: entity.razon_social,
-            tipo: entity.tipo ?? '',
-            estado: entity.estado ?? '',
-            ciudad: entity.ciudad ?? '',
-            actividadDestino: activity.destino.get(entity.cod_sicm) ?? null,
-            actividadOrigen: activity.origen.get(entity.cod_sicm) ?? null,
-          }));
-        }
+        if (candidates.length >= maxCandidates) break;
+      }
+      if (candidates.length) {
+        const entityScore = (entity: CatalogEntity): number => {
+          const name = normalizeCatalogText(entity.razon_social);
+          return allEntityTokens.reduce(
+            (score, token) => score + (name.includes(token) ? token.length * token.length : 0),
+            0,
+          );
+        };
+        candidates.sort((a, b) => entityScore(b) - entityScore(a));
+        const activity = await fetchMarketEntityActivity(candidates.map((item) => item.cod_sicm));
+        marketContext.entities = candidates.map((entity) => ({
+          codigo: entity.cod_sicm,
+          nombre: entity.razon_social,
+          tipo: entity.tipo ?? '',
+          estado: entity.estado ?? '',
+          ciudad: entity.ciudad ?? '',
+          actividadDestino: activity.destino.get(entity.cod_sicm) ?? null,
+          actividadOrigen: activity.origen.get(entity.cod_sicm) ?? null,
+        }));
       }
     }
     return { context, canSeeErp };

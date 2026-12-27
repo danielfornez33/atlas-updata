@@ -556,6 +556,7 @@ export interface CatalogMarketSummary {
   states: number;
   cities: number;
   topTypes: Array<{ tipo: string; count: number }>;
+  topStatesByPharmacies: Array<{ estado: string; farmacias: number; totalEntidades: number }>;
 }
 
 let marketSummaryCache: { fetchedAt: string; summary: CatalogMarketSummary } | null = null;
@@ -570,16 +571,23 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
   const states = new Set<string>();
   const cities = new Set<string>();
   const typeCounts = new Map<string, number>();
+  const stateStats = new Map<string, { estado: string; farmacias: number; totalEntidades: number }>();
   let pharmacyEntities = 0;
   for (const item of catalog.items) {
     const tipo = item.tipo?.trim() || 'Sin clasificar';
     typeCounts.set(tipo, (typeCounts.get(tipo) ?? 0) + 1);
-    if (isPharmacyTypeValue(tipo)) pharmacyEntities += 1;
+    const isPharmacy = isPharmacyTypeValue(tipo);
+    if (isPharmacy) pharmacyEntities += 1;
     const estado = item.estado?.trim();
     if (estado && estado !== 'Sin estado') {
       states.add(placeNorm(estado));
       const ciudad = item.ciudad?.trim();
       if (ciudad && ciudad !== 'Sin ciudad') cities.add(`${placeNorm(estado)}|${placeNorm(ciudad)}`);
+      const key = placeNorm(estado);
+      const entry = stateStats.get(key) ?? { estado, farmacias: 0, totalEntidades: 0 };
+      entry.totalEntidades += 1;
+      if (isPharmacy) entry.farmacias += 1;
+      stateStats.set(key, entry);
     }
   }
   const summary: CatalogMarketSummary = {
@@ -591,6 +599,9 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
       .slice(0, 8)
       .map(([tipo, count]) => ({ tipo, count })),
+    topStatesByPharmacies: [...stateStats.values()]
+      .sort((a, b) => b.farmacias - a.farmacias || b.totalEntidades - a.totalEntidades || a.estado.localeCompare(b.estado, 'es'))
+      .slice(0, 8),
   };
   marketSummaryCache = { fetchedAt: catalog.fetchedAt, summary };
   return summary;

@@ -557,6 +557,7 @@ export interface CatalogMarketSummary {
   cities: number;
   topTypes: Array<{ tipo: string; count: number }>;
   topStatesByPharmacies: Array<{ estado: string; farmacias: number; totalEntidades: number }>;
+  topCitiesByPharmacies: Array<{ ciudad: string; estado: string; farmacias: number; totalEntidades: number }>;
 }
 
 let marketSummaryCache: { fetchedAt: string; summary: CatalogMarketSummary } | null = null;
@@ -572,6 +573,7 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
   const cities = new Set<string>();
   const typeCounts = new Map<string, number>();
   const stateStats = new Map<string, { estado: string; farmacias: number; totalEntidades: number }>();
+  const cityStats = new Map<string, { ciudad: string; estado: string; farmacias: number; totalEntidades: number }>();
   let pharmacyEntities = 0;
   for (const item of catalog.items) {
     const tipo = item.tipo?.trim() || 'Sin clasificar';
@@ -582,7 +584,14 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
     if (estado && estado !== 'Sin estado') {
       states.add(placeNorm(estado));
       const ciudad = item.ciudad?.trim();
-      if (ciudad && ciudad !== 'Sin ciudad') cities.add(`${placeNorm(estado)}|${placeNorm(ciudad)}`);
+      if (ciudad && ciudad !== 'Sin ciudad') {
+        const cityKey = `${placeNorm(estado)}|${placeNorm(ciudad)}`;
+        cities.add(cityKey);
+        const cityEntry = cityStats.get(cityKey) ?? { ciudad, estado, farmacias: 0, totalEntidades: 0 };
+        cityEntry.totalEntidades += 1;
+        if (isPharmacy) cityEntry.farmacias += 1;
+        cityStats.set(cityKey, cityEntry);
+      }
       const key = placeNorm(estado);
       const entry = stateStats.get(key) ?? { estado, farmacias: 0, totalEntidades: 0 };
       entry.totalEntidades += 1;
@@ -601,6 +610,15 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
       .map(([tipo, count]) => ({ tipo, count })),
     topStatesByPharmacies: [...stateStats.values()]
       .sort((a, b) => b.farmacias - a.farmacias || b.totalEntidades - a.totalEntidades || a.estado.localeCompare(b.estado, 'es'))
+      .slice(0, 8),
+    topCitiesByPharmacies: [...cityStats.values()]
+      .sort(
+        (a, b) =>
+          b.farmacias - a.farmacias ||
+          b.totalEntidades - a.totalEntidades ||
+          a.ciudad.localeCompare(b.ciudad, 'es') ||
+          a.estado.localeCompare(b.estado, 'es'),
+      )
       .slice(0, 8),
   };
   marketSummaryCache = { fetchedAt: catalog.fetchedAt, summary };

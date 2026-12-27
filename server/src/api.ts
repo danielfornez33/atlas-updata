@@ -121,13 +121,14 @@ function isPharmacyCatalogType(tipo: string | null | undefined): boolean {
 /** Ranking de actividad de farmacias de una ubicación usando la analítica de scores (si está disponible). */
 async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
   items: ai.AiMarketPharmacy[];
+  byUnits: ai.AiMarketPharmacy[];
   byType: Array<{ tipo: string; items: ai.AiMarketPharmacy[] }>;
   unavailable: boolean;
 }> {
-  if (!items.length) return { items: [], byType: [], unavailable: false };
+  if (!items.length) return { items: [], byUnits: [], byType: [], unavailable: false };
   const byCode = new Map(items.map((item) => [item.cod_sicm, item] as const).filter(([code]) => Boolean(code)));
-  if (!byCode.size || !isKeyConfigured()) return { items: [], byType: [], unavailable: true };
-  if (Date.now() - locationActivityLastFailureAt < 60_000) return { items: [], byType: [], unavailable: true };
+  if (!byCode.size || !isKeyConfigured()) return { items: [], byUnits: [], byType: [], unavailable: true };
+  if (Date.now() - locationActivityLastFailureAt < 60_000) return { items: [], byUnits: [], byType: [], unavailable: true };
   try {
     const raw = await withTimeout(
       cachedGet<{ items?: Array<Record<string, unknown>> }>(
@@ -171,15 +172,19 @@ async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
       if (list.length < 3) list.push(item);
       byTypeMap.set(item.tipo || 'Sin tipo', list);
     }
+    const byUnits = [...matches]
+      .sort((a, b) => b.unidades - a.unidades || b.envios - a.envios || a.nombre.localeCompare(b.nombre, 'es'))
+      .slice(0, 5);
     locationActivityLastFailureAt = 0;
     return {
       items: matches.slice(0, 5),
+      byUnits,
       byType: [...byTypeMap.entries()].map(([tipo, list]) => ({ tipo, items: list })),
       unavailable: matches.length === 0,
     };
   } catch {
     locationActivityLastFailureAt = Date.now();
-    return { items: [], byType: [], unavailable: true };
+    return { items: [], byUnits: [], byType: [], unavailable: true };
   }
 }
 
@@ -1899,6 +1904,7 @@ a{color:var(--green)}
       cities: 0,
       topTypes: [] as Array<{ tipo: string; count: number }>,
       topStatesByPharmacies: [] as Array<{ estado: string; farmacias: number; totalEntidades: number }>,
+      topCitiesByPharmacies: [] as Array<{ ciudad: string; estado: string; farmacias: number; totalEntidades: number }>,
     }));
     const context: ai.AiChatContext = {
       organization: {
@@ -1967,6 +1973,7 @@ a{color:var(--green)}
               activityPeriodMonths: LOCATION_ACTIVITY_MONTHS,
               activityUnavailable: activity.unavailable,
               topPharmaciesByActivity: activity.items,
+              topPharmaciesByUnits: activity.byUnits,
               topPharmaciesByType: activity.byType.slice(0, 8),
             };
           }),
@@ -2146,6 +2153,10 @@ a{color:var(--green)}
       const categoryStats = new Map<string, { categoria: string; unidades: number; ingresosUsd: number }>();
       const laboratoryStats = new Map<string, { laboratorio: string; unidades: number; ingresosUsd: number }>();
       const stateStats = new Map<string, { estado: string; ventasUsd: number; pedidos: number; clients: Set<string> }>();
+      const productSalesStats = new Map<string, { sku: string; producto: string; unidades: number; ingresosUsd: number }>();
+      for (const product of snapshot.productos) {
+        productSalesStats.set(product.sku, { sku: product.sku, producto: product.nombre, unidades: 0, ingresosUsd: 0 });
+      }
       for (const order of validOrders) {
         const account = accountByCode.get(order.codigo_cliente);
         const estado = account?.estado?.trim() || 'Sin estado';
@@ -2156,6 +2167,11 @@ a{color:var(--green)}
         stateStats.set(estado, stateEntry);
         for (const line of order.lineas) {
           const product = productsBySku.get(line.sku);
+          const productEntry =
+            productSalesStats.get(line.sku) ?? { sku: line.sku, producto: line.producto || line.sku, unidades: 0, ingresosUsd: 0 };
+          productEntry.unidades += line.cantidad;
+          productEntry.ingresosUsd = round2(productEntry.ingresosUsd + line.total_usd);
+          productSalesStats.set(line.sku, productEntry);
           const category = product?.categoria?.trim() || 'General';
           const categoryEntry = categoryStats.get(category) ?? { categoria: category, unidades: 0, ingresosUsd: 0 };
           categoryEntry.unidades += line.cantidad;
@@ -2182,6 +2198,14 @@ a{color:var(--green)}
           clientesActivos: entry.clients.size,
         }))
         .sort((a, b) => b.ventasUsd - a.ventasUsd || b.pedidos - a.pedidos || a.estado.localeCompare(b.estado, 'es'));
+      context.erp.lowestSellingProducts = [...productSalesStats.values()]
+        .sort(
+          (a, b) =>
+            a.unidades - b.unidades ||
+            a.ingresosUsd - b.ingresosUsd ||
+            a.producto.localeCompare(b.producto, 'es'),
+        )
+        .slice(0, 8);
       const clientStats = new Map<
         string,
         { lastOrder: string | null; pedidosPeriodo: number; unidadesPeriodo: number; ventasPeriodoUsd: number }
@@ -2308,6 +2332,47 @@ a{color:var(--green)}
           ventasPeriodoUsd: row.ventasPeriodoUsd,
         }));
 
+      context.erp.topClientsByOrders = baseClientRows
+        .filter((row) => row.pedidosPeriodo > 0)
+        .sort(
+          (a, b) =>
+            b.pedidosPeriodo - a.pedidosPeriodo ||
+            b.unidadesPeriodo - a.unidadesPeriodo ||
+            b.ventasPeriodoUsd - a.ventasPeriodoUsd ||
+            a.nombre.localeCompare(b.nombre, 'es'),
+        )
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          vendedor: row.vendedor,
+          pedidosPeriodo: row.pedidosPeriodo,
+          unidadesPeriodo: row.unidadesPeriodo,
+          ventasPeriodoUsd: row.ventasPeriodoUsd,
+        }));
+      context.erp.lowestPurchaseClients = baseClientRows
+        .filter((row) => row.activo)
+        .sort(
+          (a, b) =>
+            a.pedidosPeriodo - b.pedidosPeriodo ||
+            a.unidadesPeriodo - b.unidadesPeriodo ||
+            a.ventasPeriodoUsd - b.ventasPeriodoUsd ||
+            a.nombre.localeCompare(b.nombre, 'es'),
+        )
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          activo: row.activo,
+          pedidosPeriodo: row.pedidosPeriodo,
+          unidadesPeriodo: row.unidadesPeriodo,
+          ventasPeriodoUsd: row.ventasPeriodoUsd,
+          ultimoPedido: row.ultimoPedido,
+          diasSinCompra: row.diasSinCompra,
+        }));
+
       if (tokens.length > 0) {
         const matchedClients = snapshot.cuentas
           .filter((account) => matchesText(`${account.codigo} ${account.nombre}`))
@@ -2321,6 +2386,19 @@ a{color:var(--green)}
             const openReceivables = snapshot.cuentas_por_cobrar.filter(
               (item) => item.codigo_cliente === account.codigo && item.saldo_usd > 0.005,
             );
+            const clientProductMap = new Map<string, { sku: string; producto: string; unidades: number; ingresosUsd: number }>();
+            for (const order of accountOrders) {
+              for (const line of order.lineas) {
+                const entry =
+                  clientProductMap.get(line.sku) ?? { sku: line.sku, producto: line.producto, unidades: 0, ingresosUsd: 0 };
+                entry.unidades += line.cantidad;
+                entry.ingresosUsd = round2(entry.ingresosUsd + line.total_usd);
+                clientProductMap.set(line.sku, entry);
+              }
+            }
+            const topProducts = [...clientProductMap.values()]
+              .sort((a, b) => b.unidades - a.unidades || b.ingresosUsd - a.ingresosUsd || a.producto.localeCompare(b.producto, 'es'))
+              .slice(0, 4);
             return {
               codigo: account.codigo,
               nombre: account.nombre,
@@ -2341,6 +2419,7 @@ a{color:var(--green)}
                   .filter((item) => item.fecha_vencimiento < today)
                   .reduce((sum, item) => sum + item.saldo_usd, 0),
               ),
+              topProducts,
             };
           });
         const matchedProducts = snapshot.productos

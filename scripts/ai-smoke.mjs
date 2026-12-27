@@ -199,6 +199,36 @@ const GERENTE_CASES = [
     ok: (a) => /droguer[ií]a/i.test(a) && /(env[ií]os|unidades)/i.test(a) && !/FARMACIA ZAMORA/i.test(a),
     label: 'ranking nacional por tipo',
   },
+  {
+    q: '¿Cuál es el producto menos vendido?',
+    ok: (a) => /(producto|unidades)/i.test(a) && !/no existe un ranking/i.test(a),
+    label: 'producto menos vendido',
+  },
+  {
+    q: '¿Qué productos compra FARMATUYA?',
+    ok: (a) => /FARMATUYA/i.test(a) && /(producto|unidades)/i.test(a) && !/no hay informaci[oó]n/i.test(a),
+    label: 'productos comprados por cliente',
+  },
+  {
+    q: '¿Cuál es la ciudad con más farmacias?',
+    ok: (a) => /(ciudad|Maracaibo|Caracas|Valencia|Barquisimeto|Matur[ií]n)/i.test(a) && /\d/.test(a),
+    label: 'ciudad con más farmacias',
+  },
+  {
+    q: '¿Cuál es el promedio de ventas por cliente?',
+    ok: (a) => /promedio de ventas por cliente/i.test(a) && /(USD|\$)/i.test(a),
+    label: 'promedio de ventas por cliente',
+  },
+  {
+    q: '¿Tengo que pagar mensualidad?',
+    ok: (a) => /(no hay mensualidad|no.*mensualidad|licencia.*manual)/i.test(a),
+    label: 'aclaración de licencia manual sin mensualidad',
+  },
+  {
+    q: '¿Cuántos productos tengo?',
+    ok: (a) => /(productos|producto)/i.test(a) && /\b12\b|\d+/.test(a) && !/34619|34620/i.test(a),
+    label: 'conteo de productos del ERP',
+  },
 ];
 
 let failures = 0;

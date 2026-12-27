@@ -1984,6 +1984,7 @@ a{color:var(--green)}
           marketContext.nationalActivityPeriodMonths = LOCATION_ACTIVITY_MONTHS;
           marketContext.nationalActivityUnavailable = nationalActivity.unavailable;
           marketContext.nationalTopPharmaciesByActivity = nationalActivity.items;
+          marketContext.nationalTopPharmaciesByType = nationalActivity.byType.slice(0, 8);
         }
       }
     }
@@ -2065,6 +2066,47 @@ a{color:var(--green)}
           severidad: alert.severidad,
           tipo: alert.tipo,
         })),
+      };
+
+      const buildPeriodMetrics = (label: string, fromDay: string, toDay: string): ai.AiPeriodMetrics => {
+        const orders = snapshot.pedidos.filter(
+          (order) =>
+            String(order.estado).toLowerCase() !== 'anulado' &&
+            order.fecha >= fromDay &&
+            order.fecha <= toDay,
+        );
+        const ventasUsd = Math.round(orders.reduce((sum, order) => sum + order.total_usd, 0) * 100) / 100;
+        const unidades = orders.reduce(
+          (sum, order) => sum + order.lineas.reduce((lineSum, line) => lineSum + line.cantidad, 0),
+          0,
+        );
+        return {
+          label,
+          from: fromDay,
+          to: toDay,
+          ventasUsd,
+          pedidos: orders.length,
+          unidades,
+          ticketPromedioUsd: orders.length ? Math.round((ventasUsd / orders.length) * 100) / 100 : 0,
+        };
+      };
+      const yesterday = shiftFieldDay(today, -1);
+      context.erp.recentPeriods = {
+        today: buildPeriodMetrics('Hoy', today, today),
+        yesterday: buildPeriodMetrics('Ayer', yesterday, yesterday),
+        last7Days: buildPeriodMetrics('Últimos 7 días', shiftFieldDay(today, -6), today),
+        currentMonth: buildPeriodMetrics('Mes actual', `${today.slice(0, 7)}-01`, today),
+        last30Days: buildPeriodMetrics('Últimos 30 días', from, today),
+      };
+      context.erp.countSummary = {
+        cuentas: snapshot.cuentas.length,
+        productos: snapshot.productos.length,
+        pedidos: snapshot.pedidos.length,
+        cuentasPorCobrar: snapshot.cuentas_por_cobrar.length,
+        cobros: snapshot.cobros.length,
+        inventario: snapshot.inventario.length,
+        clientCount: snapshot.cuentas.length,
+        activeClientCount: snapshot.cuentas.filter((account) => account.activo).length,
       };
 
       // Búsqueda dirigida: si la pregunta menciona un cliente o producto concreto,
@@ -2225,6 +2267,45 @@ a{color:var(--green)}
           pedidosPeriodo: row.pedidosPeriodo,
           diasSinCompra: row.diasSinCompra,
           ultimoPedido: row.ultimoPedido,
+        }));
+      context.erp.topBalanceClients = baseClientRows
+        .filter((row) => row.carteraTotalUsd > 0.005)
+        .sort(
+          (a, b) =>
+            b.carteraTotalUsd - a.carteraTotalUsd ||
+            b.carteraVencidaUsd - a.carteraVencidaUsd ||
+            a.nombre.localeCompare(b.nombre, 'es'),
+        )
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          ciudad: row.ciudad,
+          estado: row.estado,
+          vendedor: row.vendedor,
+          carteraTotalUsd: row.carteraTotalUsd,
+          carteraVencidaUsd: row.carteraVencidaUsd,
+        }));
+      context.erp.topClientsByUnits = baseClientRows
+        .filter((row) => row.unidadesPeriodo > 0)
+        .sort(
+          (a, b) =>
+            b.unidadesPeriodo - a.unidadesPeriodo ||
+            b.ventasPeriodoUsd - a.ventasPeriodoUsd ||
+            a.nombre.localeCompare(b.nombre, 'es'),
+        )
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          ciudad: row.ciudad,
+          estado: row.estado,
+          vendedor: row.vendedor,
+          pedidosPeriodo: row.pedidosPeriodo,
+          unidadesPeriodo: row.unidadesPeriodo,
+          ventasPeriodoUsd: row.ventasPeriodoUsd,
         }));
 
       if (tokens.length > 0) {

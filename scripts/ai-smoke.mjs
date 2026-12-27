@@ -184,6 +184,21 @@ const GERENTE_CASES = [
     ok: (a) => /(usuario|agregar|sumar)/i.test(a) && /\d/.test(a),
     label: 'cupo disponible de licencia',
   },
+  {
+    q: '¿Cuánto vendí hoy?',
+    ok: (a) => /(hoy)/i.test(a) && /(USD|\$)/i.test(a) && !/no hay datos/i.test(a),
+    label: 'ventas de hoy',
+  },
+  {
+    q: '¿Qué cliente tiene la mayor cartera total?',
+    ok: (a) => /(cliente|FARMACIA)/i.test(a) && /(USD|\$)/i.test(a) && !/desglose por fechas/i.test(a),
+    label: 'cliente con mayor cartera total',
+  },
+  {
+    q: '¿Cuál es la droguería más movida del país?',
+    ok: (a) => /droguer[ií]a/i.test(a) && /(env[ií]os|unidades)/i.test(a) && !/FARMACIA ZAMORA/i.test(a),
+    label: 'ranking nacional por tipo',
+  },
 ];
 
 let failures = 0;

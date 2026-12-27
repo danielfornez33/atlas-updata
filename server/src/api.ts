@@ -23,6 +23,8 @@ import {
   listCatalogAtLocation,
   getCatalogMarketSummary,
   listCatalogPharmacies,
+  detectCatalogTypeRequest,
+  getCatalogTypeSummary,
   normalizeText as normalizeCatalogText,
   type CatalogEntity,
 } from './catalog.js';
@@ -119,34 +121,36 @@ function isPharmacyCatalogType(tipo: string | null | undefined): boolean {
 }
 
 /** Ranking de actividad de farmacias de una ubicación usando la analítica de scores (si está disponible). */
-async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
+async function fetchLocationPharmacyActivity(items: CatalogEntity[], includeOrigin = false): Promise<{
   items: ai.AiMarketPharmacy[];
   byUnits: ai.AiMarketPharmacy[];
   byType: Array<{ tipo: string; items: ai.AiMarketPharmacy[] }>;
+  originItems: ai.AiMarketPharmacy[];
+  originByUnits: ai.AiMarketPharmacy[];
+  originByType: Array<{ tipo: string; items: ai.AiMarketPharmacy[] }>;
   unavailable: boolean;
+  originUnavailable: boolean;
 }> {
-  if (!items.length) return { items: [], byUnits: [], byType: [], unavailable: false };
+  const empty = {
+    items: [] as ai.AiMarketPharmacy[],
+    byUnits: [] as ai.AiMarketPharmacy[],
+    byType: [] as Array<{ tipo: string; items: ai.AiMarketPharmacy[] }>,
+    originItems: [] as ai.AiMarketPharmacy[],
+    originByUnits: [] as ai.AiMarketPharmacy[],
+    originByType: [] as Array<{ tipo: string; items: ai.AiMarketPharmacy[] }>,
+    unavailable: false,
+    originUnavailable: false,
+  };
+  if (!items.length) return empty;
   const byCode = new Map(items.map((item) => [item.cod_sicm, item] as const).filter(([code]) => Boolean(code)));
-  if (!byCode.size || !isKeyConfigured()) return { items: [], byUnits: [], byType: [], unavailable: true };
-  if (Date.now() - locationActivityLastFailureAt < 60_000) return { items: [], byUnits: [], byType: [], unavailable: true };
-  try {
-    const raw = await withTimeout(
-      cachedGet<{ items?: Array<Record<string, unknown>> }>(
-        'analytics/advanced/scores',
-        { rol: 'DESTINO', meses: LOCATION_ACTIVITY_MONTHS, limite: 500 },
-        TTL.analytics,
-      ),
-      4_000,
-    );
-    const localized = localizePayload(raw);
-    const rawItems = Array.isArray((localized as { items?: unknown })?.items)
-      ? ((localized as { items: unknown[] }).items as Array<Record<string, unknown>>)
-      : [];
-    const num = (value: unknown): number => {
-      const parsed = Number(value);
-      return Number.isFinite(parsed) ? parsed : 0;
-    };
-    const matches = rawItems
+  if (!byCode.size || !isKeyConfigured()) return { ...empty, unavailable: true, originUnavailable: true };
+  if (Date.now() - locationActivityLastFailureAt < 60_000) return { ...empty, unavailable: true, originUnavailable: true };
+  const num = (value: unknown): number => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const buildRole = (rawRows: Array<Record<string, unknown>>) => {
+    const matches = rawRows
       .map((row): ai.AiMarketPharmacy | null => {
         const codigo = String(row.cod_entidad ?? row.cod_sicm ?? '');
         const entity = byCode.get(codigo);
@@ -175,16 +179,45 @@ async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
     const byUnits = [...matches]
       .sort((a, b) => b.unidades - a.unidades || b.envios - a.envios || a.nombre.localeCompare(b.nombre, 'es'))
       .slice(0, 5);
-    locationActivityLastFailureAt = 0;
     return {
       items: matches.slice(0, 5),
       byUnits,
       byType: [...byTypeMap.entries()].map(([tipo, list]) => ({ tipo, items: list })),
-      unavailable: matches.length === 0,
+    };
+  };
+  const fetchRole = async (rol: 'DESTINO' | 'ORIGEN') => {
+    const raw = await withTimeout(
+      cachedGet<{ items?: Array<Record<string, unknown>> }>(
+        'analytics/advanced/scores',
+        { rol, meses: LOCATION_ACTIVITY_MONTHS, limite: 500 },
+        TTL.analytics,
+      ),
+      4_000,
+    );
+    const localized = localizePayload(raw);
+    return Array.isArray((localized as { items?: unknown })?.items)
+      ? ((localized as { items: unknown[] }).items as Array<Record<string, unknown>>)
+      : [];
+  };
+  try {
+    const [destRows, originRows] = await Promise.all([
+      fetchRole('DESTINO'),
+      includeOrigin ? fetchRole('ORIGEN').catch(() => [] as Array<Record<string, unknown>>) : Promise.resolve([]),
+    ]);
+    const destino = buildRole(destRows);
+    const origen = includeOrigin ? buildRole(originRows) : { items: [], byUnits: [], byType: [] };
+    locationActivityLastFailureAt = 0;
+    return {
+      ...destino,
+      originItems: origen.items,
+      originByUnits: origen.byUnits,
+      originByType: origen.byType,
+      unavailable: destino.items.length === 0,
+      originUnavailable: includeOrigin ? origen.items.length === 0 : false,
     };
   } catch {
     locationActivityLastFailureAt = Date.now();
-    return { items: [], byUnits: [], byType: [], unavailable: true };
+    return { ...empty, unavailable: true, originUnavailable: true };
   }
 }
 
@@ -1906,6 +1939,14 @@ a{color:var(--green)}
       topStatesByPharmacies: [] as Array<{ estado: string; farmacias: number; totalEntidades: number }>,
       topCitiesByPharmacies: [] as Array<{ ciudad: string; estado: string; farmacias: number; totalEntidades: number }>,
     }));
+    const normalizedQuestionForOrigin = normalizeCatalogText(question);
+    const wantsOriginRanking =
+      /(como origen|origen|proveedor|proveedores|como proveedor)/.test(normalizedQuestionForOrigin) &&
+      !/origen de mi organizacion|drogueria de origen/.test(normalizedQuestionForOrigin);
+    const requestedType = question.trim() ? detectCatalogTypeRequest(question) : null;
+    const catalogTypeSummary = requestedType
+      ? await getCatalogTypeSummary(requestedType).catch(() => undefined)
+      : undefined;
     const context: ai.AiChatContext = {
       organization: {
         id: tenantId,
@@ -1940,6 +1981,7 @@ a{color:var(--green)}
       market: {
         source: 'catalogo',
         summary: marketSummary,
+        typeSummary: catalogTypeSummary,
         locations: [],
       },
     };
@@ -1958,23 +2000,35 @@ a{color:var(--green)}
               if (examples.length < 3 && item.razon_social) examples.push(item.razon_social);
               typeExamples.set(tipo, examples);
             }
+            const sortedTypeCounts = [...typeCounts.entries()].sort(
+              (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'),
+            );
+            const notableTypeCounts = sortedTypeCounts.filter(([tipo]) =>
+              /farmacia|droguer|botica|consultorio popular|visitadores medicos/.test(normalizeCatalogText(tipo)),
+            );
+            const mergedTypeCounts = [...new Map([...sortedTypeCounts.slice(0, 8), ...notableTypeCounts].map((entry) => [entry[0], entry[1]])).entries()];
             const pharmacyItems = catalogItems.filter((item) => isPharmacyCatalogType(item.tipo));
-            const activity = await fetchLocationPharmacyActivity(pharmacyItems);
+            const activity = await fetchLocationPharmacyActivity(pharmacyItems, wantsOriginRanking);
             return {
               label: location.label,
               estado: location.estado,
               ciudad: location.ciudad,
               totalEntities: catalogItems.length,
               pharmacyEntities: pharmacyItems.length,
-              countsByType: [...typeCounts.entries()]
-                .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
-                .slice(0, 8)
-                .map(([tipo, count]) => ({ tipo, count, ejemplos: typeExamples.get(tipo) ?? [] })),
+              countsByType: mergedTypeCounts.map(([tipo, count]) => ({
+                tipo,
+                count,
+                ejemplos: typeExamples.get(tipo) ?? [],
+              })),
               activityPeriodMonths: LOCATION_ACTIVITY_MONTHS,
               activityUnavailable: activity.unavailable,
               topPharmaciesByActivity: activity.items,
               topPharmaciesByUnits: activity.byUnits,
               topPharmaciesByType: activity.byType.slice(0, 8),
+              topPharmaciesOrigin: activity.originItems,
+              topPharmaciesOriginByUnits: activity.originByUnits,
+              topPharmaciesOriginByType: activity.originByType.slice(0, 8),
+              originActivityUnavailable: activity.originUnavailable,
             };
           }),
         );
@@ -1987,11 +2041,14 @@ a{color:var(--green)}
           !/estado con mas|que estado tiene mas/.test(normalizedQuestion);
         if (asksNationalPharmacyRanking) {
           const pharmacyItems = await listCatalogPharmacies().catch(() => [] as CatalogEntity[]);
-          const nationalActivity = await fetchLocationPharmacyActivity(pharmacyItems);
+          const nationalActivity = await fetchLocationPharmacyActivity(pharmacyItems, wantsOriginRanking);
           marketContext.nationalActivityPeriodMonths = LOCATION_ACTIVITY_MONTHS;
           marketContext.nationalActivityUnavailable = nationalActivity.unavailable;
           marketContext.nationalTopPharmaciesByActivity = nationalActivity.items;
           marketContext.nationalTopPharmaciesByType = nationalActivity.byType.slice(0, 8);
+          marketContext.nationalTopPharmaciesOriginByActivity = nationalActivity.originItems;
+          marketContext.nationalTopPharmaciesOriginByType = nationalActivity.originByType.slice(0, 8);
+          marketContext.nationalOriginActivityUnavailable = nationalActivity.originUnavailable;
         }
       }
     }
@@ -2033,6 +2090,8 @@ a{color:var(--green)}
           ventasUsd: seller.ventasUsd,
           pedidos: seller.pedidos,
           carteraVencidaUsd: seller.carteraVencidaUsd,
+          farmaciasActivas: seller.farmaciasActivas,
+          ticketPromedioUsd: seller.ticketPromedioUsd,
         })),
         topZones: dashboard.zoneRows.slice(0, 8),
         aging: dashboard.aging,
@@ -2087,6 +2146,12 @@ a{color:var(--green)}
           (sum, order) => sum + order.lineas.reduce((lineSum, line) => lineSum + line.cantidad, 0),
           0,
         );
+        const cobranzaUsd =
+          Math.round(
+            snapshot.cobros
+              .filter((payment) => payment.fecha >= fromDay && payment.fecha <= toDay)
+              .reduce((sum, payment) => sum + payment.monto_usd, 0) * 100,
+          ) / 100;
         return {
           label,
           from: fromDay,
@@ -2095,6 +2160,7 @@ a{color:var(--green)}
           pedidos: orders.length,
           unidades,
           ticketPromedioUsd: orders.length ? Math.round((ventasUsd / orders.length) * 100) / 100 : 0,
+          cobranzaUsd,
         };
       };
       const yesterday = shiftFieldDay(today, -1);
@@ -2115,6 +2181,10 @@ a{color:var(--green)}
         clientCount: snapshot.cuentas.length,
         activeClientCount: snapshot.cuentas.filter((account) => account.activo).length,
       };
+      context.erp.averageOrdersPerActiveClient =
+        Number(dashboard.kpis.farmaciasActivas) > 0
+          ? Math.round((Number(dashboard.kpis.pedidos) / Number(dashboard.kpis.farmaciasActivas)) * 100) / 100
+          : 0;
 
       // Búsqueda dirigida: si la pregunta menciona un cliente o producto concreto,
       // se incluyen sus cifras exactas aunque no esté en el top del tablero.
@@ -2206,6 +2276,15 @@ a{color:var(--green)}
             a.producto.localeCompare(b.producto, 'es'),
         )
         .slice(0, 8);
+      context.erp.lowestRevenueProducts = [...productSalesStats.values()]
+        .sort(
+          (a, b) =>
+            a.ingresosUsd - b.ingresosUsd ||
+            a.unidades - b.unidades ||
+            a.producto.localeCompare(b.producto, 'es'),
+        )
+        .slice(0, 8);
+      context.erp.zeroSaleProducts = [...productSalesStats.values()].filter((product) => product.unidades === 0).length;
       const clientStats = new Map<
         string,
         { lastOrder: string | null; pedidosPeriodo: number; unidadesPeriodo: number; ventasPeriodoUsd: number }
@@ -2372,6 +2451,41 @@ a{color:var(--green)}
           ultimoPedido: row.ultimoPedido,
           diasSinCompra: row.diasSinCompra,
         }));
+      context.erp.topCreditLimitClients = baseClientRows
+        .slice()
+        .sort(
+          (a, b) =>
+            b.creditoLimiteUsd - a.creditoLimiteUsd ||
+            b.ventasPeriodoUsd - a.ventasPeriodoUsd ||
+            a.nombre.localeCompare(b.nombre, 'es'),
+        )
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          activo: row.activo,
+          creditoLimiteUsd: row.creditoLimiteUsd,
+          carteraTotalUsd: row.carteraTotalUsd,
+          carteraVencidaUsd: row.carteraVencidaUsd,
+        }));
+      context.erp.lowestBalanceClients = baseClientRows
+        .filter((row) => row.carteraTotalUsd > 0.005)
+        .sort(
+          (a, b) =>
+            a.carteraTotalUsd - b.carteraTotalUsd ||
+            a.carteraVencidaUsd - b.carteraVencidaUsd ||
+            a.nombre.localeCompare(b.nombre, 'es'),
+        )
+        .slice(0, 8)
+        .map((row) => ({
+          codigo: row.codigo,
+          nombre: row.nombre,
+          zona: row.zona,
+          carteraTotalUsd: row.carteraTotalUsd,
+          carteraVencidaUsd: row.carteraVencidaUsd,
+          activo: row.activo,
+        }));
 
       if (tokens.length > 0) {
         const matchedClients = snapshot.cuentas
@@ -2485,6 +2599,26 @@ a{color:var(--green)}
           const topProductos = [...productMap.values()]
             .sort((a, b) => b.unidades - a.unidades || b.ingresosUsd - a.ingresosUsd)
             .slice(0, 5);
+          const sellerMap = new Map<string, { vendedor: string; ventasUsd: number; pedidos: number; clients: Set<string> }>();
+          for (const order of validOrders) {
+            if (!accountCodes.has(order.codigo_cliente)) continue;
+            const account = snapshot.cuentas.find((item) => item.codigo === order.codigo_cliente);
+            const vendedor = account?.vendedor_nombre?.trim() || 'Sin vendedor';
+            const seller = sellerMap.get(vendedor) ?? { vendedor, ventasUsd: 0, pedidos: 0, clients: new Set<string>() };
+            seller.ventasUsd += order.total_usd;
+            seller.pedidos += 1;
+            seller.clients.add(order.codigo_cliente);
+            sellerMap.set(vendedor, seller);
+          }
+          const topVendedores = [...sellerMap.values()]
+            .map((seller) => ({
+              vendedor: seller.vendedor,
+              ventasUsd: round2(seller.ventasUsd),
+              pedidos: seller.pedidos,
+              farmaciasActivas: seller.clients.size,
+            }))
+            .sort((a, b) => b.ventasUsd - a.ventasUsd || b.pedidos - a.pedidos || a.vendedor.localeCompare(b.vendedor, 'es'))
+            .slice(0, 5);
           return {
             label: location.label,
             estado: location.estado,
@@ -2496,6 +2630,7 @@ a{color:var(--green)}
             ventasPeriodoUsd: round2(rows.reduce((sum, row) => sum + row.ventasPeriodoUsd, 0)),
             topClientes,
             topProductos,
+            topVendedores,
           };
         });
       }
@@ -2519,6 +2654,12 @@ a{color:var(--green)}
         'versus', 'contra', 'indica', 'indique', 'informacion', 'zona', 'zonas', 'estado', 'estados',
         'categoria', 'categorias', 'laboratorio', 'laboratorios', 'aging', 'antiguedad', 'inventario',
         'ticket', 'promedio', 'factura', 'facturas', 'pedido', 'pedidos', 'ranking', 'riesgo', 'cartera',
+        'mas', 'menos', 'mayor', 'mayores', 'menor', 'menores', 'mejor', 'mejores', 'peor', 'peores',
+        'primer', 'primeros', 'primera', 'primeras', 'ultimo', 'ultimos', 'ultima', 'ultimas',
+        'estas', 'estos', 'esas', 'esos', 'aquel', 'aquella', 'aquellos', 'aquellas', 'entre', 'sobre',
+        'solo', 'tambien', 'todo', 'todos', 'toda', 'todas', 'cada', 'otro', 'otros', 'otra', 'otras',
+        'estoy', 'esta', 'estan', 'somos', 'tienen', 'tiene', 'tengo', 'tenemos', 'ser', 'son', 'fue',
+        'sido', 'siendo', 'hacer', 'hace', 'hacen', 'puede', 'pueden', 'puedo', 'podemos', 'quiero',
       ]);
       const smallStopWords = new Set([
         'de', 'la', 'el', 'en', 'un', 'mi', 'tu', 'su', 'al', 'lo', 'es', 'ha', 'si', 'no', 'se', 'te',

@@ -22,6 +22,10 @@ const VENDOR = {
   email: process.env.UPDATA_VENDOR_EMAIL || 'vendedor@atlas.local',
   password: process.env.UPDATA_VENDOR_PASSWORD || 'AtlasDemo#2026',
 };
+const SUPERVISOR = {
+  email: process.env.UPDATA_SUPERVISOR_EMAIL || 'supervisor@atlas.local',
+  password: process.env.UPDATA_SUPERVISOR_PASSWORD || 'AtlasDemo#2026',
+};
 
 function makeClient() {
   let cookie = '';
@@ -131,6 +135,11 @@ const ADMIN_CASES = [
     ok: (a) => /FARMACIA ROJAS/i.test(a) && /(env[ií]os|unidades|Valencia|actividad)/i.test(a),
     label: 'ficha de entidad del catálogo por nombre',
   },
+  {
+    q: '¿Cuánto he cobrado este mes?',
+    ok: (a) => /(cobranza|cobrad|USD)/i.test(a) && /2423[.,]54/.test(a),
+    label: 'cobranza del mes actual',
+  },
 ];
 
 const GERENTE_CASES = [
@@ -229,6 +238,90 @@ const GERENTE_CASES = [
     ok: (a) => /(productos|producto)/i.test(a) && /\b12\b|\d+/.test(a) && !/34619|34620/i.test(a),
     label: 'conteo de productos del ERP',
   },
+  {
+    q: '¿Cuál es la ciudad con más droguerías?',
+    ok: (a) => /(ciudad|Caracas|Distrito Capital)/i.test(a) && /droguer[ií]a/i.test(a) && /\d/.test(a),
+    label: 'ciudad con más droguerías',
+  },
+];
+
+const SUPERVISOR_CASES = [
+  {
+    q: '¿Qué vendedor tiene más ticket promedio?',
+    ok: (a) => /Jes[uú]s Marcano/i.test(a) && /147[.,]85/.test(a),
+    label: 'vendedor con mayor ticket promedio',
+  },
+  {
+    q: '¿Cuál es el cliente con mayor límite de crédito?',
+    ok: (a) => /PLANSUAREZ/i.test(a) && /3[.,]?000/.test(a),
+    label: 'cliente con mayor límite de crédito',
+  },
+  {
+    q: '¿Cuál es la farmacia más movida en Maracaibo como origen?',
+    ok: (a) => /Maracaibo/i.test(a) && /origen/i.test(a) && /138[.,]?915/.test(a),
+    label: 'ranking por origen en ciudad',
+  },
+  {
+    q: '¿Cuál es la droguería más movida en Caracas?',
+    ok: (a) => /Caracas/i.test(a) && /DROPHARMA D&M/i.test(a) && /489/.test(a),
+    label: 'ranking por tipo en Caracas',
+  },
+  {
+    q: '¿Cuántas farmacias comunitarias hay en Maracaibo?',
+    ok: (a) => /Maracaibo/i.test(a) && /farmacias comunitarias/i.test(a) && /15/.test(a),
+    label: 'farmacias comunitarias por ciudad',
+  },
+  {
+    q: '¿Cuántas farmacias comunitarias hay en Venezuela?',
+    ok: (a) =>
+      /Venezuela/i.test(a) &&
+      /farmacias comunitarias/i.test(a) &&
+      /\d/.test(a) &&
+      !/34[.,]?6[0-9]{2}|34619|34620/.test(a),
+    label: 'total nacional de farmacias comunitarias',
+  },
+  {
+    q: '¿Cuántas farmacias hospitalarias hay en Maracaibo?',
+    ok: (a) => /Maracaibo/i.test(a) && /farmacias hospitalarias/i.test(a) && /\d/.test(a),
+    label: 'farmacias hospitalarias por ciudad',
+  },
+  {
+    q: '¿Cuántos consultorios populares hay en Venezuela?',
+    ok: (a) => /Venezuela/i.test(a) && /consultorios populares/i.test(a) && /\d/.test(a),
+    label: 'consultorios populares a nivel nacional',
+  },
+  {
+    q: '¿Cuál es el estado con más droguerías?',
+    ok: (a) => /(estado|Miranda)/i.test(a) && /droguer[ií]a/i.test(a) && /\d/.test(a),
+    label: 'estado con más droguerías',
+  },
+  {
+    q: '¿Cuál es el cliente con menor cartera total?',
+    ok: (a) => /PLANSUAREZ/i.test(a) && /80[.,]51/.test(a),
+    label: 'cliente con menor cartera abierta',
+  },
+  {
+    q: '¿Cuál es el promedio de pedidos por cliente?',
+    ok: (a) => /promedio/i.test(a) && /pedidos/i.test(a) && /cliente/i.test(a) && /\d/.test(a),
+    label: 'promedio de pedidos por cliente activo',
+  },
+  {
+    q: '¿Cuántos productos sin ventas tengo?',
+    ok: (a) => /(^|\D)0(\D|$)|no hay productos/i.test(a) && /(productos?|ventas?)/i.test(a),
+    label: 'productos sin ventas en el período',
+  },
+  {
+    q: '¿Qué producto tiene menos ingresos?',
+    ok: (a) => /Losart[aá]n/i.test(a) && /88[.,]20/.test(a),
+    label: 'producto con menos ingresos',
+  },
+  {
+    q: '¿Qué producto vende más unidades en Maracaibo?',
+    ok: (a) =>
+      /Maracaibo/i.test(a) &&
+      /(no hay|no tengo|sin (datos|ventas|clientes)|no registra|0 (cuenta|pedido))/i.test(a),
+    label: 'sin productos ERP inventados en ciudad sin clientes',
+  },
 ];
 
 let failures = 0;
@@ -300,6 +393,22 @@ if (vendorLogin.status === 200) {
     report('vendedor consulta directorio por ubicación', market.status === 200 && /Maracaibo/i.test(answer) && /(env[ií]os|unidades|farmacias)/i.test(answer), answer.slice(0, 140));
   } catch (error) {
     report('vendedor consulta directorio por ubicación', false, error instanceof Error ? error.message : String(error));
+  }
+}
+
+const supervisor = makeClient();
+const supervisorLogin = await supervisor.login(SUPERVISOR);
+report('login supervisor', supervisorLogin.status === 200, `HTTP ${supervisorLogin.status}`);
+if (supervisorLogin.status === 200) {
+  for (const testCase of SUPERVISOR_CASES) {
+    try {
+      const result = await supervisor.chat(testCase.q);
+      const answer = result.status === 200 ? String(result.data.answer ?? '') : JSON.stringify(result.data);
+      const passed = result.status === 200 && testCase.ok(answer);
+      report(`${testCase.label} · «${testCase.q}»`, passed, result.status === 200 ? answer.slice(0, 140) : `HTTP ${result.status}`);
+    } catch (error) {
+      report(`${testCase.label} · «${testCase.q}»`, false, error instanceof Error ? error.message : String(error));
+    }
   }
 }
 

@@ -625,6 +625,98 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
   return summary;
 }
 
+export interface CatalogTypeRequest {
+  key: string;
+  label: string;
+}
+
+export interface CatalogTypeSummary {
+  label: string;
+  total: number;
+  byType: Array<{ tipo: string; count: number }>;
+  topStates: Array<{ estado: string; count: number }>;
+  topCities: Array<{ ciudad: string; estado: string; count: number }>;
+}
+
+export function detectCatalogTypeRequest(question: string): CatalogTypeRequest | null {
+  const q = placeNorm(question);
+  if (/farmacias? comerciales?/.test(q)) return { key: 'farmacias_comerciales', label: 'farmacias comerciales' };
+  if (/farmacias? comunitarias?/.test(q)) return { key: 'farmacias_comunitarias', label: 'farmacias comunitarias' };
+  if (/farmacias? hospitalarias?/.test(q)) return { key: 'farmacias_hospitalarias', label: 'farmacias hospitalarias' };
+  if (/farmacias? no registradas?/.test(q)) return { key: 'farmacias_no_registradas', label: 'farmacias no registradas' };
+  if (/droguerias?/.test(q)) return { key: 'droguerias', label: 'droguerías' };
+  if (/boticas?/.test(q)) return { key: 'boticas', label: 'boticas' };
+  if (/consultorios? populares?/.test(q)) return { key: 'consultorios_populares', label: 'consultorios populares' };
+  if (/visitadores? medicos?/.test(q)) return { key: 'visitadores_medicos', label: 'visitadores médicos' };
+  if (/farmacias?/.test(q)) return { key: 'farmacias', label: 'farmacias, droguerías y boticas' };
+  return null;
+}
+
+export function catalogTypeMatches(key: string, tipoNorm: string): boolean {
+  switch (key) {
+    case 'farmacias_comerciales':
+      return tipoNorm === 'farmacias comerciales';
+    case 'farmacias_comunitarias':
+      return tipoNorm.includes('farmacia comunitaria');
+    case 'farmacias_hospitalarias':
+      return tipoNorm.includes('farmacia hospitalaria');
+    case 'farmacias_no_registradas':
+      return tipoNorm.includes('farmacias no registradas');
+    case 'droguerias':
+      return tipoNorm.includes('droguer');
+    case 'boticas':
+      return tipoNorm.includes('botica');
+    case 'consultorios_populares':
+      return tipoNorm.startsWith('consultorio popular');
+    case 'visitadores_medicos':
+      return tipoNorm.includes('visitadores medicos');
+    case 'farmacias':
+      return /farmacia|droguer|botica/.test(tipoNorm);
+    default:
+      return false;
+  }
+}
+
+export async function getCatalogTypeSummary(request: CatalogTypeRequest): Promise<CatalogTypeSummary> {
+  const catalog = await ensureCatalog();
+  const byTypeMap = new Map<string, number>();
+  const stateMap = new Map<string, number>();
+  const cityMap = new Map<string, { ciudad: string; estado: string; count: number }>();
+  let total = 0;
+  for (const item of catalog.items) {
+    const tipo = item.tipo?.trim() || 'Sin clasificar';
+    if (!catalogTypeMatches(request.key, placeNorm(tipo))) continue;
+    total += 1;
+    byTypeMap.set(tipo, (byTypeMap.get(tipo) ?? 0) + 1);
+    const estado = item.estado?.trim();
+    if (estado && estado !== 'Sin estado') {
+      stateMap.set(estado, (stateMap.get(estado) ?? 0) + 1);
+      const ciudad = item.ciudad?.trim();
+      if (ciudad && ciudad !== 'Sin ciudad') {
+        const key = `${placeNorm(estado)}|${placeNorm(ciudad)}`;
+        const entry = cityMap.get(key) ?? { ciudad, estado, count: 0 };
+        entry.count += 1;
+        cityMap.set(key, entry);
+      }
+    }
+  }
+  return {
+    label: request.label,
+    total,
+    byType: [...byTypeMap.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
+      .slice(0, 8)
+      .map(([tipo, count]) => ({ tipo, count })),
+    topStates: [...stateMap.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
+      .slice(0, 6)
+      .map(([estado, count]) => ({ estado, count })),
+    topCities: [...cityMap.values()]
+      .sort((a, b) => b.count - a.count || a.ciudad.localeCompare(b.ciudad, 'es') || a.estado.localeCompare(b.estado, 'es'))
+      .slice(0, 6),
+  };
+}
+
 export async function listCatalogPharmacies(): Promise<CatalogEntity[]> {
   const catalog = await ensureCatalog();
   return catalog.items.filter((item) => isPharmacyTypeValue(item.tipo));

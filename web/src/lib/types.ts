@@ -98,6 +98,7 @@ export interface OverviewResponse {
   months: number;
   series: OverviewSeriesRow[];
   metadata?: MetaInfo;
+  range?: { desde: string; hasta: string } | null;
 }
 
 export interface TopEntityRow {
@@ -515,6 +516,8 @@ export interface TickerData {
 
 export interface TerminalData {
   meses: number;
+  range?: { desde: string; hasta: string } | null;
+  rango?: 'meses' | 'historico' | 'custom';
   resumen: Resumen | null;
   analyticsStatus: AnalyticsStatus | null;
   overview: OverviewResponse | null;

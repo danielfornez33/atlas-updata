@@ -154,7 +154,11 @@ export default function DatosPage() {
           {analytics ? (
             <div className="space-y-4">
               <dl className="grid grid-cols-2 gap-2.5">
-                <InlineStat label="Meses cargados" value={loadedMonths} hint="meses distintos con agregados" />
+                <InlineStat
+                  label="Meses cargados"
+                  value={loadedMonths}
+                  hint={analytics.coverage?.desde ? `${analytics.coverage.desde.slice(0, 7)} → ${analytics.coverage.hasta.slice(0, 7)}` : 'meses distintos con agregados'}
+                />
                 <InlineStat label="Estado" value={analytics.enabled ? 'Activo' : 'Inactivo'} hint="servicio de analítica" />
                 <InlineStat label="Watermark" value={<span className="text-[12px]">{fmtDate(analytics.watermark, true)}</span>} hint="última actualización de agregados" />
                 <InlineStat label="Último refresco" value={<span className="text-[12px]">{statusLabel(analytics.last_run?.status)}</span>} hint={analytics.last_run?.finished_at ? fmtDate(analytics.last_run.finished_at, true) : 'sin ejecuciones'} />
@@ -162,16 +166,27 @@ export default function DatosPage() {
 
               <div className="space-y-2 rounded-lg border border-line bg-abyss-925/50 px-3 py-2.5 text-[11.5px]">
                 <div className="flex items-start justify-between gap-3">
-                  <span className="text-mist-500">Próxima carga histórica</span>
+                  <span className="text-mist-500">Backfill histórico</span>
+                  <span className={`text-right font-mono text-[10.5px] ${analytics.historical_complete ? 'text-emerald-300' : 'text-amber-200'}`}>
+                    {analytics.historical_complete
+                      ? 'Completado'
+                      : analytics.backfill_next
+                        ? `${analytics.backfill_next} → ${analytics.backfill_until ?? '—'}`
+                        : 'Sin pendientes'}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-mist-500">Cobertura disponible</span>
                   <span className="text-right font-mono text-[10.5px] text-mist-200">
-                    {analytics.backfill_next ? `${analytics.backfill_next} → ${analytics.backfill_until ?? '—'}` : 'Sin pendientes'}
+                    {analytics.coverage?.desde ? `${analytics.coverage.desde.slice(0, 7)} → ${analytics.coverage.hasta.slice(0, 7)}` : '—'}
                   </span>
                 </div>
               </div>
 
               <p className="text-[10.5px] leading-relaxed text-mist-500">
-                La analítica se reconstruye mes a mes; las tareas de actualización masiva requieren permisos de escritura que
-                esta aplicación no utiliza.
+                La analítica se actualiza mes a mes en la fuente. Cuando el backfill histórico está completo, la serie y los
+                rankings pueden consultarse por cualquier rango de fechas; esta aplicación solo realiza lecturas y no ejecuta
+                actualizaciones masivas.
               </p>
             </div>
           ) : (

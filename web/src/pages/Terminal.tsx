@@ -6,6 +6,7 @@ import {
   ArrowUpRight,
   Boxes,
   Building2,
+  CalendarRange,
   Compass,
   Database,
   FileCheck2,
@@ -87,15 +88,54 @@ function MarketTooltip({ active, payload, metric }: { active?: boolean; payload?
 
 export default function TerminalPage() {
   const [meses, setMeses] = useState(6);
+  const [rangeMode, setRangeMode] = useState<'meses' | 'historico' | 'custom'>('meses');
+  const [desde, setDesde] = useState('');
+  const [hasta, setHasta] = useState('');
+  const [appliedRange, setAppliedRange] = useState<{ desde: string; hasta: string } | null>(null);
+  const [rangeError, setRangeError] = useState<string | null>(null);
   const [metric, setMetric] = useState<ChartMetric>('envios');
   const [rankTab, setRankTab] = useState<RankingTab>('droguerias');
   const navigate = useNavigate();
 
+  const requestParams =
+    rangeMode === 'historico'
+      ? { rango: 'historico' }
+      : rangeMode === 'custom' && appliedRange
+        ? { desde: appliedRange.desde, hasta: appliedRange.hasta }
+        : { meses };
+
   const { data, loading, error, reload } = useAsync<TerminalData>(
-    () => api.get<TerminalData>('/terminal', { meses }),
-    [meses],
+    () => api.get<TerminalData>('/terminal', requestParams),
+    [rangeMode, meses, appliedRange?.desde, appliedRange?.hasta],
     { keepPrevious: true },
   );
+
+  const choosePreset = (value: string) => {
+    setRangeError(null);
+    if (value === 'historico') {
+      setRangeMode('historico');
+      setAppliedRange(null);
+      return;
+    }
+    if (value === 'custom') return;
+    setRangeMode('meses');
+    setAppliedRange(null);
+    setMeses(Number(value));
+  };
+
+  const applyCustomRange = () => {
+    if (!desde || !hasta) {
+      setRangeError('Selecciona fecha desde y hasta para consultar el rango histórico.');
+      return;
+    }
+    if (desde > hasta) {
+      setRangeError('La fecha «desde» no puede ser posterior a la fecha «hasta».');
+      return;
+    }
+    setRangeError(null);
+    setRangeMode('custom');
+    setAppliedRange({ desde, hasta });
+  };
 
   const months = useMemo(() => summarizeOverview(data?.overview?.series), [data]);
   const latest = months[months.length - 1] ?? null;
@@ -188,19 +228,56 @@ export default function TerminalPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Segmented
-            value={String(meses)}
-            onChange={(value) => setMeses(Number(value))}
+            value={rangeMode === 'historico' ? 'historico' : rangeMode === 'custom' ? 'custom' : String(meses)}
+            onChange={choosePreset}
             options={[
               { value: '3', label: '3M' },
               { value: '6', label: '6M' },
               { value: '12', label: '12M' },
               { value: '24', label: '24M' },
+              { value: 'historico', label: 'Histórico', title: 'Serie histórica completa disponible en la fuente' },
+              ...(rangeMode === 'custom' ? [{ value: 'custom', label: 'Personalizado' }] : []),
             ]}
           />
           <button type="button" className="btn btn-sm" onClick={reload} disabled={loading}>
             <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> Actualizar
           </button>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-abyss-850/50 px-3 py-2">
+        <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-mist-300">
+          <CalendarRange className="h-3.5 w-3.5 text-signal" /> Rango histórico personalizado
+        </span>
+        <input
+          type="date"
+          className="input !w-auto !py-1 text-[11.5px]"
+          value={desde}
+          onChange={(event) => setDesde(event.target.value)}
+          aria-label="Fecha desde"
+        />
+        <span className="text-[11px] text-mist-500">→</span>
+        <input
+          type="date"
+          className="input !w-auto !py-1 text-[11.5px]"
+          value={hasta}
+          onChange={(event) => setHasta(event.target.value)}
+          aria-label="Fecha hasta"
+        />
+        <button
+          type="button"
+          className="btn btn-xs"
+          onClick={applyCustomRange}
+          disabled={!desde || !hasta || (rangeMode === 'custom' && appliedRange?.desde === desde && appliedRange?.hasta === hasta)}
+        >
+          Aplicar rango
+        </button>
+        {rangeError && <span className="text-[11px] text-rose-300">{rangeError}</span>}
+        {data?.range && (
+          <span className="ml-auto font-mono text-[10px] uppercase tracking-[0.1em] text-mist-500">
+            Consultando {data.range.desde} → {data.range.hasta}
+          </span>
+        )}
       </div>
 
       {error && data && (
@@ -237,8 +314,14 @@ export default function TerminalPage() {
         />
         <StatCard
           label="Período analizado"
-          value={status ? `${Number(status.coverage.meses)} meses` : '—'}
-          sub={status ? `${monthLabel(status.coverage.desde)} → ${monthLabel(status.coverage.hasta)}` : undefined}
+          value={months.length ? `${months.length} mes${months.length === 1 ? '' : 'es'}` : '—'}
+          sub={
+            (data?.range?.desde ?? months[0]?.month ?? status?.coverage.desde)
+              ? `${monthLabel(data?.range?.desde ?? months[0]?.month ?? status?.coverage.desde)} → ${monthLabel(data?.range?.hasta ?? months[months.length - 1]?.month ?? status?.coverage.hasta)}${
+                  data?.rango === 'historico' && data.analyticsStatus?.historical_complete ? ' · histórico completo' : ''
+                }`
+              : undefined
+          }
           icon={Database}
           tone="signal"
         />
@@ -290,7 +373,7 @@ export default function TerminalPage() {
                       </linearGradient>
                     </defs>
                     <CartesianGrid stroke={CHART.grid} vertical={false} strokeDasharray="3 3" />
-                    <XAxis dataKey="label" tickLine={false} axisLine={{ stroke: CHART.grid }} tickMargin={8} />
+                    <XAxis dataKey="label" tickLine={false} axisLine={{ stroke: CHART.grid }} tickMargin={8} minTickGap={28} />
                     <YAxis tickLine={false} axisLine={false} tickFormatter={(v: number) => fmtCompact(v)} width={58} />
                     <Tooltip content={<MarketTooltip metric={metric} />} cursor={{ stroke: CHART.axis, strokeDasharray: '3 3' }} />
                     <Area
@@ -330,7 +413,11 @@ export default function TerminalPage() {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
         <Panel
           className="xl:col-span-2"
-          eyebrow={`Top 10 · últimos ${meses} meses`}
+          eyebrow={
+            data?.range
+              ? `Top 10 · ${monthLabel(data.range.desde)} → ${monthLabel(data.range.hasta)}`
+              : `Top 10 · últimos ${meses} meses`
+          }
           title="Líderes del mercado"
           icon={Layers}
           noPadding

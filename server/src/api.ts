@@ -388,6 +388,20 @@ function summarizeOverview(series: OverviewSeriesRow[]) {
   return { months, latest: months[months.length - 1] ?? null, prev: months[months.length - 2] ?? null };
 }
 
+function parseIsoDay(value: string, label: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(`${value}T00:00:00Z`))) {
+    throw new workspace.HttpError(422, `${label}: fecha inválida (AAAA-MM-DD).`);
+  }
+  return value;
+}
+
+function countCalendarMonths(desde: string, hasta: string): number {
+  const [y1, m1] = desde.split('-').map(Number);
+  const [y2, m2] = hasta.split('-').map(Number);
+  if (![y1, m1, y2, m2].every(Number.isFinite)) return 0;
+  return Math.max(0, (y2 - y1) * 12 + (m2 - m1) + 1);
+}
+
 const PROXY_WHITELIST: RegExp[] = [
   /^analytics\/status$/,
   /^analytics\/overview$/,
@@ -1311,19 +1325,69 @@ a{color:var(--green)}
     auth.requirePermission('dashboard.view'),
     ah(async (req, res) => {
       const meses = intParam(req.query.meses, 6, 1, 24);
-      const [resumen, analyticsStatus, overview, detailsOrigen, detailsDestino] = await Promise.all([
+      const rangoRaw = typeof req.query.rango === 'string' ? req.query.rango.trim().toLowerCase() : '';
+      const wantsHistorico = ['historico', 'histórico', 'all', 'todo'].includes(rangoRaw);
+      const desdeRaw = typeof req.query.desde === 'string' ? req.query.desde.trim() : '';
+      const hastaRaw = typeof req.query.hasta === 'string' ? req.query.hasta.trim() : '';
+      const analyticsStatus = await cachedGet<{ coverage?: { desde?: string; hasta?: string } }>(
+        'analytics/status',
+        {},
+        TTL.status,
+      ).catch(() => null);
+
+      let range: { desde: string; hasta: string } | null = null;
+      let rangeMode: 'meses' | 'historico' | 'custom' = 'meses';
+      if (wantsHistorico) {
+        const coverageDesde = typeof analyticsStatus?.coverage?.desde === 'string' ? analyticsStatus.coverage.desde.slice(0, 10) : '';
+        const coverageHasta = typeof analyticsStatus?.coverage?.hasta === 'string' ? analyticsStatus.coverage.hasta.slice(0, 10) : '';
+        if (!coverageDesde || !coverageHasta) {
+          throw new workspace.HttpError(
+            503,
+            'La fuente no reportó el rango de cobertura histórico. Intenta de nuevo o selecciona fechas manualmente.',
+          );
+        }
+        range = { desde: coverageDesde, hasta: coverageHasta };
+        rangeMode = 'historico';
+      } else if (desdeRaw || hastaRaw) {
+        if (!desdeRaw || !hastaRaw) {
+          throw new workspace.HttpError(422, 'Indica desde y hasta con formato AAAA-MM-DD para consultar un rango histórico.');
+        }
+        const desde = parseIsoDay(desdeRaw, 'Desde');
+        const hasta = parseIsoDay(hastaRaw, 'Hasta');
+        if (desde > hasta) throw new workspace.HttpError(422, 'El rango histórico es inválido: desde no puede ser posterior a hasta.');
+        range = { desde, hasta };
+        rangeMode = 'custom';
+      }
+
+      const upstreamQuery: Query = range ? { desde: range.desde, hasta: range.hasta } : { meses };
+      const [resumen, overviewRaw, detailsOrigen, detailsDestino] = await Promise.all([
         cachedGet('export/resumen', {}, TTL.resumen).catch(() => null),
-        cachedGet('analytics/status', {}, TTL.status).catch(() => null),
-        cachedGet('analytics/overview', { meses }, TTL.overview).catch(() => null),
-        cachedGet('analytics/overview-details', { meses, rol: 'ORIGEN' }, TTL.details).catch(() => null),
-        cachedGet('analytics/overview-details', { meses, rol: 'DESTINO' }, TTL.details).catch(() => null),
+        cachedGet<{ series?: OverviewSeriesRow[]; range?: { desde?: string; hasta?: string }; months?: number }>(
+          'analytics/overview',
+          upstreamQuery,
+          TTL.overview,
+        ).catch(() => null),
+        cachedGet('analytics/overview-details', { ...upstreamQuery, rol: 'ORIGEN' }, TTL.details).catch(() => null),
+        cachedGet('analytics/overview-details', { ...upstreamQuery, rol: 'DESTINO' }, TTL.details).catch(() => null),
       ]);
+      const overviewRange = overviewRaw?.range;
+      const responseRange = range ?? (overviewRange?.desde && overviewRange?.hasta ? { desde: overviewRange.desde.slice(0, 10), hasta: overviewRange.hasta.slice(0, 10) } : null);
+      const uniqueMonths = new Set(
+        (overviewRaw?.series ?? [])
+          .map((row) => String(row.month ?? '').slice(0, 7))
+          .filter(Boolean),
+      ).size;
+      const responseMeses = responseRange
+        ? uniqueMonths || countCalendarMonths(responseRange.desde, responseRange.hasta)
+        : meses;
       notifyAdminCoverage(analyticsStatus);
       res.json({
-        meses,
+        meses: responseMeses,
+        range: responseRange,
+        rango: responseRange ? rangeMode : 'meses',
         resumen,
         analyticsStatus,
-        overview,
+        overview: overviewRaw,
         details: { ORIGEN: detailsOrigen, DESTINO: detailsDestino },
         generatedAt: new Date().toISOString(),
       });
@@ -1468,16 +1532,20 @@ a{color:var(--green)}
     auth.requirePermission('shipments.view'),
     rateLimit('shipments', 60, 60, 'consultas de envíos'),
     ah(async (req, res) => {
-      const desde = firstString(req.query.desde);
-      const hasta = firstString(req.query.hasta);
+      const desdeRaw = firstString(req.query.desde);
+      const hastaRaw = firstString(req.query.hasta);
       const estatus = firstString(req.query.estatus);
       const limite = intParam(req.query.limite, 50, 1, 200);
       const offset = intParam(req.query.offset, 0, 0, 5_000_000);
+      const desde = desdeRaw ? parseIsoDay(desdeRaw, 'Desde') : '';
+      const hasta = hastaRaw ? parseIsoDay(hastaRaw, 'Hasta') : '';
+      if (desde && hasta && desde > hasta) {
+        throw new workspace.HttpError(422, 'El rango de fechas es inválido: desde no puede ser posterior a hasta.');
+      }
 
-      const hastaFull = hasta && /^\d{4}-\d{2}-\d{2}$/.test(hasta) ? `${hasta} 23:59:59` : hasta;
       const upstreamQuery: Query = { limite, offset };
       if (desde) upstreamQuery.desde = desde;
-      if (hastaFull) upstreamQuery.hasta = hastaFull;
+      if (hasta) upstreamQuery.hasta = hasta;
       if (estatus) upstreamQuery.estatus = estatus;
 
       const rows = await cachedGet<Array<Record<string, unknown>>>('export/guias', upstreamQuery, TTL.guides);

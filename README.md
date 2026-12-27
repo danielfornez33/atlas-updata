@@ -16,7 +16,7 @@ scoring, riesgo de cartera, alertas y trazabilidad de envíos), todo sobre una i
 
 | Módulo | Ruta | Qué aporta |
 |---|---|---|
-| **Terminal de mercado** | `/` | KPIs del último mes, serie mensual, cobertura analítica, líderes del mercado, geografía, categorías y distribución de estatus. |
+| **Terminal de mercado** | `/` | KPIs del último mes, serie histórica completa (backfill 2015→2026), ventanas de 3/6/12/24 meses o rango de fechas personalizado, líderes del mercado, geografía, categorías y distribución de estatus. |
 | **Directorio de empresas** | `/empresas` | Explorador comercial con búsqueda y filtros por tipo/estado (solo actores comerciales autorizados), estado activo/inactivo por recepción de envíos (45 días), selección múltiple, exportación CSV, watchlist, comparador y listas. |
 | **Ficha 360** | `/empresas/:cod` | Datos maestros, señales operativas, score y benchmark por rol, tendencia, red de contrapartes, productos/proveedores, cartera y riesgo. |
 | **Screener** | `/screener` | Ranking filtrable por tier, estado, score y búsqueda; orden por volumen, frecuencia o contrapartes; exportación CSV. |
@@ -817,7 +817,7 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `GET` | `/api/health` | Liveness del BFF. |
 | `GET` | `/api/meta` | Diagnóstico: configuración, caché, catálogo y upstream. |
 | `GET` | `/api/ticker` | Indicadores resumidos para la barra superior. |
-| `GET` | `/api/terminal?meses=` | Datos agregados de la terminal (resumen, serie, rankings, cobertura). |
+| `GET` | `/api/terminal?meses=` · `/api/terminal?desde=&hasta=` · `/api/terminal?rango=historico` | Datos agregados de la terminal (resumen, serie, rankings, cobertura). Acepta ventana relativa en meses, rango histórico por fechas o la serie histórica completa. |
 | `GET` | `/api/datos` | Estado del recolector, cobertura, distribuciones y métricas de caché. |
 | `GET` | `/api/catalog/facets` | Facetas de tipo/estado y total del catálogo. |
 | `GET` | `/api/catalog/entities` | Búsqueda paginada y filtrada del catálogo local (`segmento=comercial` limita a los 19 tipos comerciales; incluye `activa_recepcion`, `ultima_recepcion` y `dias_sin_recepcion`). |
@@ -893,9 +893,11 @@ internamente a los nombres de la fuente). El frontend nunca envía ni ve la clav
 
 ## Advertencias de interpretación
 
-- La analítica se calcula sobre **meses agregados**. Cuando la fuente reporta cobertura parcial, el software no muestra
-  advertencias al respecto en la interfaz: se envía una notificación interna únicamente a los superadministradores (una vez
-  al día) y el detalle técnico permanece en el API para diagnóstico.
+- La analítica se calcula sobre **meses agregados**. La fuente reporta actualmente el backfill histórico completado
+  (cobertura 2015-03 → 2026-12, 132 meses con datos) y la Terminal permite consultar la serie completa o cualquier rango
+  `desde`/`hasta`; si en el futuro la fuente vuelve a reportar cobertura parcial, el software no muestra advertencias en la
+  interfaz: envía una notificación interna únicamente a los superadministradores (una vez al día) y el detalle técnico
+  permanece en el API para diagnóstico.
 - **Envíos**, **unidades** y **participación** representan despachos observados en el mercado; no equivalen a ventas al
   consumidor, inventario ni facturación.
 - En rankings de producto las unidades de envío no están disponibles: el agregado mensual no conserva envíos únicos por

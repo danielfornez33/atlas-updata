@@ -19,6 +19,9 @@ import {
   lookupName,
   searchCatalog,
   isExplorerEntityType,
+  detectCatalogLocations,
+  listCatalogAtLocation,
+  normalizeText as normalizeCatalogText,
   type CatalogEntity,
 } from './catalog.js';
 import * as workspace from './workspace.js';
@@ -90,6 +93,82 @@ function codesFromQuery(value: unknown): string[] {
     .flatMap((item) => String(item).split(','))
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+const LOCATION_ACTIVITY_MONTHS = 12;
+let locationActivityLastFailureAt = 0;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isPharmacyCatalogType(tipo: string | null | undefined): boolean {
+  return /farmacia|droguer|botica/.test(normalizeCatalogText(tipo ?? ''));
+}
+
+/** Ranking de actividad de farmacias de una ubicación usando la analítica de scores (si está disponible). */
+async function fetchLocationPharmacyActivity(items: CatalogEntity[]): Promise<{
+  items: ai.AiMarketPharmacy[];
+  unavailable: boolean;
+}> {
+  if (!items.length) return { items: [], unavailable: false };
+  const byCode = new Map(items.map((item) => [item.cod_sicm, item] as const).filter(([code]) => Boolean(code)));
+  if (!byCode.size || !isKeyConfigured()) return { items: [], unavailable: true };
+  if (Date.now() - locationActivityLastFailureAt < 60_000) return { items: [], unavailable: true };
+  try {
+    const raw = await withTimeout(
+      cachedGet<{ items?: Array<Record<string, unknown>> }>(
+        'analytics/advanced/scores',
+        { rol: 'DESTINO', meses: LOCATION_ACTIVITY_MONTHS, limite: 500 },
+        TTL.analytics,
+      ),
+      4_000,
+    );
+    const localized = localizePayload(raw);
+    const rawItems = Array.isArray((localized as { items?: unknown })?.items)
+      ? ((localized as { items: unknown[] }).items as Array<Record<string, unknown>>)
+      : [];
+    const num = (value: unknown): number => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const matches = rawItems
+      .map((row): ai.AiMarketPharmacy | null => {
+        const codigo = String(row.cod_entidad ?? row.cod_sicm ?? '');
+        const entity = byCode.get(codigo);
+        if (!entity) return null;
+        return {
+          codigo,
+          nombre: String(row.razon_social ?? entity.razon_social ?? ''),
+          tipo: entity.tipo ?? String(row.tipo ?? ''),
+          score: Math.round(num(row.score) * 100) / 100,
+          tier: String(row.tier ?? ''),
+          envios: num(row.total_envios ?? row.envios ?? row.total_guias ?? row.guias),
+          unidades: num(row.total_unidades ?? row.unidades),
+          contrapartes: num(row.contrapartes),
+          meses: num(row.meses),
+          ultima: typeof row.ultima === 'string' ? row.ultima.slice(0, 10) : null,
+        };
+      })
+      .filter((item): item is ai.AiMarketPharmacy => item !== null)
+      .sort((a, b) => b.envios - a.envios || b.score - a.score || a.nombre.localeCompare(b.nombre, 'es'))
+      .slice(0, 5);
+    locationActivityLastFailureAt = 0;
+    return { items: matches, unavailable: matches.length === 0 };
+  } catch {
+    locationActivityLastFailureAt = Date.now();
+    return { items: [], unavailable: true };
+  }
 }
 
 /**
@@ -1714,6 +1793,9 @@ a{color:var(--green)}
     const wallet = commerce.getWalletSummary(user.id, user.roleId, tenantId);
     const ratesPayload = await rates.getBcvRates(false).catch(() => null);
     const canSeeErp = auth.hasAnyPermission(user, ['crm.view_all']);
+    const detectedLocations = question.trim()
+      ? await detectCatalogLocations(question, 2).catch(() => [])
+      : [];
     const context: ai.AiChatContext = {
       organization: {
         id: tenantId,
@@ -1744,6 +1826,35 @@ a{color:var(--green)}
         note: 'El rol del usuario no tiene permiso crm.view_all; no se incluyen ventas, cartera, clientes ni inventario.',
       },
     };
+    if (detectedLocations.length) {
+      const locations = await Promise.all(
+        detectedLocations.map(async (location) => {
+          const catalogItems = await listCatalogAtLocation(location).catch(() => [] as CatalogEntity[]);
+          const typeCounts = new Map<string, number>();
+          for (const item of catalogItems) {
+            const tipo = item.tipo?.trim() || 'Sin clasificar';
+            typeCounts.set(tipo, (typeCounts.get(tipo) ?? 0) + 1);
+          }
+          const pharmacyItems = catalogItems.filter((item) => isPharmacyCatalogType(item.tipo));
+          const activity = await fetchLocationPharmacyActivity(pharmacyItems);
+          return {
+            label: location.label,
+            estado: location.estado,
+            ciudad: location.ciudad,
+            totalEntities: catalogItems.length,
+            pharmacyEntities: pharmacyItems.length,
+            countsByType: [...typeCounts.entries()]
+              .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'es'))
+              .slice(0, 8)
+              .map(([tipo, count]) => ({ tipo, count })),
+            activityPeriodMonths: LOCATION_ACTIVITY_MONTHS,
+            activityUnavailable: activity.unavailable,
+            topPharmaciesByActivity: activity.items,
+          };
+        }),
+      );
+      context.market = { source: 'catalogo', locations };
+    }
     if (canSeeErp) {
       const status = erp.getStatus(tenantId);
       const snapshot = erp.getSnapshot(tenantId);
@@ -1896,6 +2007,84 @@ a{color:var(--green)}
           });
         context.erp.matchedClients = matchedClients.length ? matchedClients : undefined;
         context.erp.matchedProducts = matchedProducts.length ? matchedProducts : undefined;
+      }
+
+      if (detectedLocations.length) {
+        const clientStats = new Map<
+          string,
+          { lastOrder: string | null; pedidosPeriodo: number; unidadesPeriodo: number; ventasPeriodoUsd: number }
+        >();
+        for (const order of snapshot.pedidos) {
+          if (String(order.estado).toLowerCase() === 'anulado') continue;
+          const entry =
+            clientStats.get(order.codigo_cliente) ??
+            { lastOrder: null, pedidosPeriodo: 0, unidadesPeriodo: 0, ventasPeriodoUsd: 0 };
+          if (!entry.lastOrder || order.fecha > entry.lastOrder) entry.lastOrder = order.fecha;
+          if (order.fecha >= from && order.fecha <= today) {
+            entry.pedidosPeriodo += 1;
+            entry.unidadesPeriodo += order.lineas.reduce((sum, line) => sum + line.cantidad, 0);
+            entry.ventasPeriodoUsd = round2(entry.ventasPeriodoUsd + order.total_usd);
+          }
+          clientStats.set(order.codigo_cliente, entry);
+        }
+        const receivables = new Map<string, { total: number; overdue: number }>();
+        for (const item of snapshot.cuentas_por_cobrar) {
+          if (item.saldo_usd <= 0.005) continue;
+          const entry = receivables.get(item.codigo_cliente) ?? { total: 0, overdue: 0 };
+          entry.total = round2(entry.total + item.saldo_usd);
+          if (item.fecha_vencimiento < today) entry.overdue = round2(entry.overdue + item.saldo_usd);
+          receivables.set(item.codigo_cliente, entry);
+        }
+        context.erp.locationClients = detectedLocations.map((location) => {
+          const estadoNorm = normalize(location.estado);
+          const ciudadNorm = location.ciudad ? normalize(location.ciudad) : null;
+          const accounts = snapshot.cuentas.filter(
+            (account) =>
+              normalize(account.estado) === estadoNorm &&
+              (ciudadNorm === null || normalize(account.ciudad) === ciudadNorm),
+          );
+          const rows = accounts.map((account) => {
+            const stats = clientStats.get(account.codigo);
+            const debt = receivables.get(account.codigo);
+            const lastOrder = stats?.lastOrder ?? null;
+            return {
+              codigo: account.codigo,
+              nombre: account.nombre,
+              estado: account.estado,
+              ciudad: account.ciudad,
+              zona: account.zona,
+              vendedor: account.vendedor_nombre,
+              activo: account.activo,
+              pedidosPeriodo: stats?.pedidosPeriodo ?? 0,
+              unidadesPeriodo: stats?.unidadesPeriodo ?? 0,
+              ventasPeriodoUsd: stats?.ventasPeriodoUsd ?? 0,
+              ultimoPedido: lastOrder,
+              diasSinCompra: lastOrder ? daysBetweenLocal(lastOrder, today) : null,
+              carteraTotalUsd: debt?.total ?? 0,
+              carteraVencidaUsd: debt?.overdue ?? 0,
+            };
+          });
+          const topClientes = rows
+            .slice()
+            .sort(
+              (a, b) =>
+                b.ventasPeriodoUsd - a.ventasPeriodoUsd ||
+                b.pedidosPeriodo - a.pedidosPeriodo ||
+                a.nombre.localeCompare(b.nombre, 'es'),
+            )
+            .slice(0, 5);
+          return {
+            label: location.label,
+            estado: location.estado,
+            ciudad: location.ciudad,
+            cuentas: accounts.length,
+            cuentasActivas: accounts.filter((account) => account.activo).length,
+            pedidosPeriodo: rows.reduce((sum, row) => sum + row.pedidosPeriodo, 0),
+            unidadesPeriodo: rows.reduce((sum, row) => sum + row.unidadesPeriodo, 0),
+            ventasPeriodoUsd: round2(rows.reduce((sum, row) => sum + row.ventasPeriodoUsd, 0)),
+            topClientes,
+          };
+        });
       }
     }
     return { context, canSeeErp };

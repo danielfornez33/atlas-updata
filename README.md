@@ -522,8 +522,10 @@ respuestas breves basadas en su contexto real y con foco en **bajo costo**:
   reglas locales, costo $0) y `openrouter` (exige la clave). Sin `OPENROUTER_API_KEY`, la app funciona en modo local.
 - **Contexto permitido**: licencia y créditos diarios de la organización/usuario, tasas BCV y, si el usuario tiene `crm.view_all`, el resumen
   del tablero gerencial (últimos 30 días: KPIs, top clientes/productos/vendedores, stock bajo, vencimientos y alertas).
-  Sin ese permiso, el asistente no recibe ni revela ventas, cartera, clientes ni inventario. Nunca se envían credenciales,
-  claves API ni contactos no desbloqueados.
+  Si la pregunta menciona una ciudad o estado del catálogo (por ejemplo Maracaibo o Zulia), se añaden el directorio local
+  de esa ubicación y el ranking de actividad de sus farmacias/droguerías; con `crm.view_all` se agregan también los clientes
+  del ERP ubicados allí. Sin ese permiso, el asistente no recibe ni revela ventas, cartera, clientes ni inventario. Nunca se
+  envían credenciales, claves API ni contactos no desbloqueados.
 - **Contexto de calidad para modelos pequeños**: los hechos se envían en español legible (no JSON técnico) y, si la pregunta
   menciona un cliente o producto por nombre/código, se buscan coincidencias exactas en el snapshot y se agregan sus cifras
   (ventas del período, pedidos, cartera, stock, vencimientos) aunque no estén en el top del tablero. El prompt exige copiar

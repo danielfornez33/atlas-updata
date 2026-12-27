@@ -454,6 +454,102 @@ export async function searchCatalog(params: CatalogSearchParams): Promise<Catalo
   return { items, total, page, pageSize, pages, tookMs: Date.now() - started };
 }
 
+export interface CatalogLocationMatch {
+  estado: string;
+  ciudad: string | null;
+  label: string;
+}
+
+interface CatalogPlaceIndex {
+  fetchedAt: string;
+  states: Array<{ norm: string; estado: string; count: number }>;
+  cities: Array<{ norm: string; ciudad: string; estado: string; count: number }>;
+}
+
+let placeIndexCache: CatalogPlaceIndex | null = null;
+
+function placeNorm(value: unknown): string {
+  return normalizeText(value).replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function getPlaceIndex(catalog: CatalogState): CatalogPlaceIndex {
+  if (placeIndexCache && placeIndexCache.fetchedAt === catalog.fetchedAt) return placeIndexCache;
+  const stateMap = new Map<string, { estado: string; count: number }>();
+  const cityMap = new Map<string, { norm: string; ciudad: string; estado: string; count: number }>();
+  for (const item of catalog.items) {
+    const estado = String(item.estado ?? '').trim();
+    if (!estado || estado === 'Sin estado') continue;
+    const estadoNorm = placeNorm(estado);
+    if (!estadoNorm) continue;
+    const stateEntry = stateMap.get(estadoNorm) ?? { estado, count: 0 };
+    stateEntry.count += 1;
+    stateMap.set(estadoNorm, stateEntry);
+    const ciudad = String(item.ciudad ?? '').trim();
+    if (!ciudad || ciudad === 'Sin ciudad') continue;
+    const ciudadNorm = placeNorm(ciudad);
+    if (!ciudadNorm) continue;
+    const key = `${estadoNorm}|${ciudadNorm}`;
+    const cityEntry = cityMap.get(key) ?? { norm: ciudadNorm, ciudad, estado, count: 0 };
+    cityEntry.count += 1;
+    cityMap.set(key, cityEntry);
+  }
+  placeIndexCache = {
+    fetchedAt: catalog.fetchedAt,
+    states: [...stateMap.entries()].map(([norm, entry]) => ({ norm, estado: entry.estado, count: entry.count })),
+    cities: [...cityMap.values()],
+  };
+  return placeIndexCache;
+}
+
+/** Detecta ciudades o estados venezolanos mencionados en una pregunta usando el catálogo local. */
+export async function detectCatalogLocations(question: string, max = 2): Promise<CatalogLocationMatch[]> {
+  const catalog = await ensureCatalog();
+  const index = getPlaceIndex(catalog);
+  const q = ` ${placeNorm(question)} `;
+  if (q.trim().length < 3) return [];
+  const has = (phrase: string) => phrase.length >= 4 && q.includes(` ${phrase} `);
+  const cityMatches = index.cities
+    .filter((city) => has(city.norm))
+    .sort((a, b) => b.norm.length - a.norm.length || b.count - a.count);
+  const stateMatches = index.states
+    .filter((state) => has(state.norm) && !cityMatches.some((city) => placeNorm(city.estado) === state.norm))
+    .sort((a, b) => b.norm.length - a.norm.length || b.count - a.count);
+  const matches: CatalogLocationMatch[] = [
+    ...cityMatches.map((city) => ({
+      estado: city.estado,
+      ciudad: city.ciudad,
+      label: `${city.ciudad}, ${city.estado}`,
+    })),
+    ...stateMatches.map((state) => ({
+      estado: state.estado,
+      ciudad: null,
+      label: state.estado,
+    })),
+  ];
+  const seen = new Set<string>();
+  const unique: CatalogLocationMatch[] = [];
+  for (const match of matches) {
+    const key = `${placeNorm(match.estado)}|${match.ciudad ? placeNorm(match.ciudad) : '*'}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(match);
+    if (unique.length >= max) break;
+  }
+  return unique;
+}
+
+/** Entidades del catálogo local ubicadas en una ciudad/estado detectado. */
+export async function listCatalogAtLocation(location: CatalogLocationMatch): Promise<CatalogEntity[]> {
+  const catalog = await ensureCatalog();
+  const estadoNorm = placeNorm(location.estado);
+  const ciudadNorm = location.ciudad ? placeNorm(location.ciudad) : null;
+  return catalog.items.filter(
+    (item) =>
+      placeNorm(item.estado) === estadoNorm &&
+      (ciudadNorm === null || placeNorm(item.ciudad) === ciudadNorm),
+  );
+}
+
 export async function lookupCodes(codes: string[]): Promise<CatalogEntity[]> {
   const catalog = await ensureCatalog();
   const result: CatalogEntity[] = [];

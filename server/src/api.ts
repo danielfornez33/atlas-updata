@@ -1742,7 +1742,22 @@ a{color:var(--green)}
 
   router.get('/admin/tenants', canViewUsers, (req, res) => {
     const canSeeAll = req.user!.roleId === 'superadmin';
-    res.json({ tenants: visibleTenants(req), canCreate: canSeeAll, suggestedLicense: tenants.getSuggestedLicense() });
+    const enriched = visibleTenants(req).map((tenant) => {
+      const orgUsers = auth.listUsers(tenant.id);
+      const byRole: Record<string, number> = {};
+      for (const member of orgUsers) {
+        byRole[member.roleId] = (byRole[member.roleId] ?? 0) + 1;
+      }
+      return {
+        ...tenant,
+        stats: {
+          totalUsers: orgUsers.length,
+          activeUsers: orgUsers.filter((member) => member.active).length,
+          byRole,
+        },
+      };
+    });
+    res.json({ tenants: enriched, canCreate: canSeeAll, suggestedLicense: tenants.getSuggestedLicense() });
   });
 
   router.post('/admin/tenants', (req, res, next) => {
@@ -1757,6 +1772,40 @@ a{color:var(--green)}
       `Organización creada: ${tenant.name} (${tenant.slug}) · licencia ${tenant.maxUsers} usuario(s) · ${tenant.dailyCreditsPerUser} crédito(s) diarios por usuario`,
     );
     res.status(201).json({ tenant, suggestedLicense: tenants.getSuggestedLicense() });
+  });
+
+  router.patch('/admin/tenants/:id', (req, res, next) => {
+    if (req.user!.roleId !== 'superadmin') {
+      next(new workspace.HttpError(403, 'Solo un superadministrador puede modificar organizaciones.'));
+      return;
+    }
+    const tenantId = String(req.params.id);
+    const current = tenants.getTenant(tenantId);
+    if (!current) {
+      next(new workspace.HttpError(404, 'Organización (tenant) no encontrada.'));
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.active === false && tenantId === req.user!.tenantId) {
+      throw new workspace.HttpError(422, 'No puedes desactivar tu propia organización mientras la estás usando.');
+    }
+    if (body.maxUsers !== undefined && body.maxUsers !== null && String(body.maxUsers).trim() !== '') {
+      const nextMax = Number(body.maxUsers);
+      const activeUsers = auth.listUsers(tenantId).filter((user) => user.active).length;
+      if (Number.isInteger(nextMax) && nextMax >= 1 && activeUsers > nextMax) {
+        throw new workspace.HttpError(
+          422,
+          `No puedes fijar la licencia en ${nextMax} usuario(s): la organización tiene ${activeUsers} usuario(s) activo(s). Desactiva cuentas primero.`,
+        );
+      }
+    }
+    const tenant = tenants.updateTenant(tenantId, body);
+    auth.recordAudit(
+      req.user!,
+      'tenant.update',
+      `Organización actualizada: ${tenant.name} (${tenant.slug}) · ${tenant.active ? 'activa' : 'inactiva'} · licencia ${tenant.maxUsers} usuario(s) / ${tenant.dailyCreditsPerUser} créditos · carrito ${tenant.cartEnabled ? 'activado' : 'desactivado'}`,
+    );
+    res.json({ tenant });
   });
 
   router.patch('/admin/tenants/:id/license', (req, res, next) => {

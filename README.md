@@ -34,7 +34,7 @@ scoring, riesgo de cartera, alertas y trazabilidad de envíos), todo sobre una i
 | **Alertas & watchlist** | `/alertas` | Empresas vigiladas y constructor de reglas (score, caída de unidades, baja actividad, tier) con evaluación automática. |
 | **Explorador de envíos** | `/envios` | Consulta de un envío por número con trazabilidad completa (origen, destino, productos, lotes, cantidades) y explorador por rango de fechas/estatus, limitado a flujos entre actores comerciales autorizados. |
 | **Datos & cobertura** | `/datos` | Estado del recolector, cobertura analítica, distribuciones, telemetría de caché, gobernanza y advertencias metodológicas. |
-| **Administración** | `/admin` | Administración SaaS multi-tenant: usuarios, roles, matriz de permisos granulares, overrides individuales, cambio de contraseña, registro de actividad, **Licencias y créditos** e **Integraciones ERP** (conectores nativos Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One y SAP S/4HANA; credenciales cifradas, clave push, droguería origen, snapshot y estado de sincronización por organización). |
+| **Administración** | `/admin` | Administración SaaS multi-tenant: **Organizaciones** (crear/editar empresa, licencia, estado y jerarquía Gerente → Supervisor → Vendedores), usuarios por organización, roles, matriz de permisos granulares, overrides individuales, cambio de contraseña, registro de actividad, **Licencias y créditos** e **Integraciones ERP** (conectores nativos Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One y SAP S/4HANA; credenciales cifradas, clave push, droguería origen, snapshot y estado de sincronización por organización). |
 
 Extras transversales:
 
@@ -225,10 +225,7 @@ primer acceso.
 
 - **Organizaciones**: cada droguería es un tenant (`server/data/tenants.json`). Los usuarios llevan `tenantId` y solo ven
   usuarios, licencia (cantidad de usuarios y créditos diarios por usuario), créditos consumidos y configuración ERP de su
-  organización. El superadministrador crea organizaciones (`POST /api/admin/tenants` con `maxUsers` y
-  `dailyCreditsPerUser`) desde **Administración → Integraciones ERP** o ajusta la licencia en **Licencias y créditos**, y puede elegir otra organización en **Administración → Integraciones ERP** para
-  configurarla (las rutas administrativas aceptan `tenantId` por query/body solo para superadmin; cualquier otro rol que
-  intente apuntar a otra organización recibe `403`).
+  organización. El superadministrador crea y edita organizaciones desde **Administración → Organizaciones** (`POST /api/admin/tenants` y `PATCH /api/admin/tenants/:id` con nombre, slug, estado, `maxUsers`, `dailyCreditsPerUser` y carrito opcional), y desde ahí crea el **Gerente**, **Supervisor** y **Vendedores** de cada organización (la pestaña **Usuarios** incluye un selector de organización para el superadmin). También puede ajustar la licencia desde **Licencias y créditos**. Las rutas administrativas aceptan `tenantId` por query/body solo para superadmin; cualquier otro rol que intente apuntar a otra organización recibe `403`.
 - **Aislamiento ERP**: cada tenant tiene su propio bloque en `server/data/erp.json`: `settings` (droguería origen,
   snapshot, metadatos y hash de clave de integración), `snapshot` normalizado y `connections` por conector. Las credenciales
   de cada conector se cifran con AES-256-GCM usando `INTEGRATION_SECRET` (variable de entorno) o una clave local de 32 bytes
@@ -845,6 +842,7 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `PUT/DELETE` | `/api/admin/integrations/erp/connections/:connector` | Guardar/eliminar configuración y credenciales cifradas de Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One o SAP S/4HANA para el tenant activo. |
 | `POST` | `/api/admin/integrations/erp/connections/:connector/test`, `/sync` | Probar la conexión guardada o sincronizar el ERP del tenant activo e ingestar su snapshot normalizado. |
 | `GET/POST` | `/api/admin/tenants` | Listar organizaciones (superadmin ve todas) y crear una nueva organización con `maxUsers` y `dailyCreditsPerUser` (solo superadmin). |
+| `PATCH` | `/api/admin/tenants/:id` | Editar nombre, slug, estado activo, licencia (`maxUsers`, `dailyCreditsPerUser`) y carrito opcional de una organización (solo superadmin). |
 | `PATCH` | `/api/admin/tenants/:id/license` | Ajustar `maxUsers` y `dailyCreditsPerUser` de una organización (solo superadmin). |
 | `GET/PATCH` | `/api/admin/credits`, `/api/admin/credits/company`, `/api/admin/credits/costs` | Licencia, consumo diario por usuario, reinicio de consumo y tarifas de datos (`admin.credits.view/manage`). |
 | `GET` | `/api/rates/bcv` | Tasas oficiales BCV de Dólar (USD) y Euro (EUR) en bolívares, con caché de 15 minutos y respaldo en disco (`server/data/rates.json`). |

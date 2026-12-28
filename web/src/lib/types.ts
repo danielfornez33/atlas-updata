@@ -1442,6 +1442,16 @@ export interface Tenant extends TenantLicense {
   updatedAt: string;
 }
 
+export interface TenantStats {
+  totalUsers: number;
+  activeUsers: number;
+  byRole: Record<string, number>;
+}
+
+export interface AdminTenant extends Tenant {
+  stats: TenantStats;
+}
+
 export type ApiScope =
   | 'catalog:read'
   | 'contacts:reveal'

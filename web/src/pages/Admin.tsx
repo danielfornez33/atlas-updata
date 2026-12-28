@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Activity,
+  Building2,
   Check,
   Coins,
   Lock,
@@ -22,8 +23,9 @@ import { useAsync } from '../lib/hooks';
 import { useAuth } from '../context/AuthContext';
 import { useApp } from '../context/AppContext';
 import { cn, errorMessage, fmtDate, timeAgo } from '../lib/format';
-import type { AdminUser, AuditEntry, PermissionDef, RoleDef, RolesResponse } from '../lib/types';
+import type { AdminTenant, AdminUser, AuditEntry, PermissionDef, RoleDef, RolesResponse, TenantLicense } from '../lib/types';
 import { AdminCredits } from '../components/AdminCredits';
+import { AdminOrganizations } from '../components/AdminOrganizations';
 import { AdminIntegrations } from '../components/AdminIntegrations';
 import { AdminApi } from '../components/AdminApi';
 import {
@@ -37,7 +39,7 @@ import {
   StatCard,
 } from '../components/ui';
 
-type AdminTab = 'users' | 'roles' | 'audit' | 'credits' | 'integrations' | 'api';
+type AdminTab = 'organizations' | 'users' | 'roles' | 'audit' | 'credits' | 'integrations' | 'api';
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -102,7 +104,9 @@ const AUDIT_LABELS: Record<string, string> = {
   'integration.connector_sync': 'Sincronización de conector ERP',
   'integration.connector_sync_error': 'Error de conector ERP',
   'tenant.create': 'Organización creada',
+  'tenant.update': 'Organización actualizada',
   'tenant.license_update': 'Licencia actualizada',
+  'tenant.features_update': 'Módulos de organización actualizados',
   'api_key.create': 'Clave de API creada',
   'api_key.update': 'Clave de API actualizada',
   'api_key.rotate': 'Clave de API rotada',
@@ -142,9 +146,17 @@ export default function AdminPage() {
   const canViewApiKeys = can(['admin.integrations.view', 'admin.integrations.manage']);
   const canManageApiKeys = can('admin.integrations.manage');
   const [searchParams] = useSearchParams();
+  const isSuperadmin = me?.roleId === 'superadmin';
+  const [selectedOrgId, setSelectedOrgId] = useState(() => me?.tenantId ?? '');
+  const [editorInitialRole, setEditorInitialRole] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!selectedOrgId && me?.tenantId) setSelectedOrgId(me.tenantId);
+  }, [selectedOrgId, me?.tenantId]);
 
   const tabs = useMemo(() => {
     const list: Array<{ id: AdminTab; label: string; icon: typeof Users }> = [];
+    if (isSuperadmin) list.push({ id: 'organizations', label: 'Organizaciones', icon: Building2 });
     if (canUsers) list.push({ id: 'users', label: 'Usuarios', icon: Users });
     if (canViewRoles) list.push({ id: 'roles', label: 'Roles y permisos', icon: ShieldCheck });
     if (canAudit) list.push({ id: 'audit', label: 'Actividad', icon: Activity });
@@ -152,18 +164,34 @@ export default function AdminPage() {
     if (canViewIntegrations) list.push({ id: 'integrations', label: 'Integraciones ERP', icon: Plug });
     if (canViewApiKeys) list.push({ id: 'api', label: 'API para apps', icon: Webhook });
     return list;
-  }, [canUsers, canViewRoles, canAudit, canViewCredits, canViewIntegrations, canViewApiKeys]);
+  }, [isSuperadmin, canUsers, canViewRoles, canAudit, canViewCredits, canViewIntegrations, canViewApiKeys]);
 
   const initialTab = (() => {
     const value = searchParams.get('tab');
-    return value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
+    return value === 'organizations' || value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
   })();
   const [tabChoice, setTabChoice] = useState<AdminTab | null>(initialTab);
   const activeTab: AdminTab = tabChoice && tabs.some((t) => t.id === tabChoice) ? tabChoice : (tabs[0]?.id ?? 'audit');
 
+  const tenantsState = useAsync<{ tenants: AdminTenant[]; canCreate: boolean; suggestedLicense?: TenantLicense }>(
+    () =>
+      canUsers || isSuperadmin
+        ? api.get<{ tenants: AdminTenant[]; canCreate: boolean; suggestedLicense?: TenantLicense }>('/admin/tenants')
+        : Promise.resolve({ tenants: [], canCreate: false }),
+    [canUsers, isSuperadmin],
+    { keepPrevious: true },
+  );
+  const orgTenants = tenantsState.data?.tenants ?? [];
+  const selectedOrg = orgTenants.find((tenant) => tenant.id === selectedOrgId) ?? null;
   const usersState = useAsync<{ users: AdminUser[] }>(
-    () => (canUsers ? api.get<{ users: AdminUser[] }>('/admin/users') : Promise.resolve({ users: [] })),
-    [canUsers],
+    () =>
+      canUsers
+        ? api.get<{ users: AdminUser[] }>(
+            '/admin/users',
+            isSuperadmin && selectedOrgId ? { tenantId: selectedOrgId } : undefined,
+          )
+        : Promise.resolve({ users: [] }),
+    [canUsers, isSuperadmin, selectedOrgId],
     { keepPrevious: true },
   );
   const rolesState = useAsync<RolesResponse | null>(
@@ -183,6 +211,7 @@ export default function AdminPage() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const reloadAll = () => {
+    tenantsState.reload();
     usersState.reload();
     rolesState.reload();
     auditState.reload();
@@ -191,6 +220,16 @@ export default function AdminPage() {
 
   const handleSaved = () => {
     reloadAll();
+  };
+
+  const handleManageUsers = (tenantId: string, options?: { openNew?: boolean; roleId?: string }) => {
+    setSelectedOrgId(tenantId);
+    setTabChoice('users');
+    if (options?.openNew) {
+      setEditorUser(null);
+      setEditorInitialRole(options.roleId ?? 'vendedor');
+      setEditorOpen(true);
+    }
   };
 
   const handleToggleActive = async (user: AdminUser) => {
@@ -224,15 +263,38 @@ export default function AdminPage() {
           <div className="label mb-1.5">Administración · Seguridad e integraciones</div>
           <h1 className="text-[24px] font-semibold tracking-[-0.01em] text-mist-50 lg:text-[27px]">Administración</h1>
           <p className="mt-1 max-w-2xl text-[12.5px] leading-relaxed text-mist-500">
-            Gestiona las cuentas de tu organización, el esquema de roles, los permisos granulares, la licencia con sus créditos diarios y la conexión con
-            el ERP de la droguería. Los cambios quedan registrados en la actividad del sistema.
+            {isSuperadmin
+              ? 'Crea y administra las organizaciones (empresas) de la plataforma, su licencia y los usuarios de cada una con jerarquía Gerente → Supervisor → Vendedores. Los cambios quedan auditados.'
+              : 'Gestiona las cuentas de tu organización, el esquema de roles, los permisos granulares, la licencia con sus créditos diarios y la conexión con el ERP de la droguería. Los cambios quedan registrados en la actividad del sistema.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {isSuperadmin && orgTenants.length > 0 && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-line bg-abyss-925/60 px-2 py-1">
+              <Building2 className="h-3.5 w-3.5 text-signal" />
+              <label htmlFor="admin-org-select" className="text-[10.5px] font-medium text-mist-500">
+                Organización
+              </label>
+              <select
+                id="admin-org-select"
+                className="input !w-auto !border-0 !bg-transparent !py-1 text-[11.5px]"
+                value={selectedOrgId}
+                onChange={(event) => setSelectedOrgId(event.target.value)}
+              >
+                {orgTenants.map((tenant) => (
+                  <option key={tenant.id} value={tenant.id} disabled={!tenant.active && tenant.id !== selectedOrgId}>
+                    {tenant.name}
+                    {tenant.active ? '' : ' (inactiva)'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => {
+              tenantsState.reload();
               usersState.reload();
               rolesState.reload();
               auditState.reload();
@@ -251,6 +313,7 @@ export default function AdminPage() {
                 disabled={!rolesData}
                 onClick={() => {
                   setEditorUser(null);
+                  setEditorInitialRole('vendedor');
                   setEditorOpen(true);
                 }}
               >
@@ -283,6 +346,28 @@ export default function AdminPage() {
         })}
       </div>
 
+      {activeTab === 'organizations' && isSuperadmin && (
+        <AdminOrganizations
+          tenants={orgTenants}
+          loading={tenantsState.loading}
+          error={tenantsState.error}
+          reload={tenantsState.reload}
+          suggestedLicense={tenantsState.data?.suggestedLicense}
+          toast={toast}
+          highlightedTenantId={selectedOrgId}
+          onManageUsers={handleManageUsers}
+        />
+      )}
+
+      {activeTab === 'users' && isSuperadmin && selectedOrg && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-signal/30 bg-signal/[0.06] px-3 py-2 text-[11.5px] text-mist-300">
+          <Building2 className="h-3.5 w-3.5 text-signal" />
+          Mostrando usuarios de <strong className="text-mist-50">{selectedOrg.name}</strong>
+          {!selectedOrg.active && <span className="text-rose-300">· organización inactiva</span>}
+          <span className="text-mist-500">· jerarquía: Gerente → Supervisor → Vendedores</span>
+        </div>
+      )}
+
       {activeTab === 'users' && (
         <UsersSection
           users={users}
@@ -295,10 +380,12 @@ export default function AdminPage() {
           setConfirmDeleteId={setConfirmDeleteId}
           onCreate={() => {
             setEditorUser(null);
+            setEditorInitialRole('vendedor');
             setEditorOpen(true);
           }}
           onEdit={(user) => {
             setEditorUser(user);
+            setEditorInitialRole(undefined);
             setEditorOpen(true);
           }}
           onToggleActive={(user) => void handleToggleActive(user)}
@@ -335,6 +422,7 @@ export default function AdminPage() {
       {inviteOpen && rolesData && (
         <InviteUserModal
           roles={rolesData.roles}
+          tenantId={isSuperadmin ? selectedOrgId : undefined}
           onClose={() => setInviteOpen(false)}
           onSaved={() => {
             reloadAll();
@@ -350,7 +438,12 @@ export default function AdminPage() {
           roles={rolesData.roles}
           modules={rolesData.modules}
           currentUserId={me?.id ?? ''}
-          onClose={() => setEditorOpen(false)}
+          tenantId={isSuperadmin ? selectedOrgId : undefined}
+          initialRoleId={editorInitialRole}
+          onClose={() => {
+            setEditorOpen(false);
+            setEditorInitialRole(undefined);
+          }}
           onSaved={(saved) => {
             toast(editorUser ? `Usuario ${saved.name} actualizado` : `Usuario ${saved.name} creado`, 'success');
             setEditorOpen(false);
@@ -368,11 +461,13 @@ export default function AdminPage() {
 
 function InviteUserModal({
   roles,
+  tenantId,
   onClose,
   onSaved,
   toast,
 }: {
   roles: RoleDef[];
+  tenantId?: string;
   onClose: () => void;
   onSaved: () => void;
   toast: (message: string, kind?: 'success' | 'error' | 'info' | 'warning') => void;
@@ -405,6 +500,7 @@ function InviteUserModal({
         name: name.trim(),
         email: email.trim().toLowerCase(),
         roleId,
+        ...(tenantId ? { tenantId } : {}),
       });
       onSaved();
       if (res.devInviteUrl) {
@@ -974,6 +1070,8 @@ function UserEditorModal({
   roles,
   modules,
   currentUserId,
+  tenantId,
+  initialRoleId,
   onClose,
   onSaved,
 }: {
@@ -981,6 +1079,8 @@ function UserEditorModal({
   roles: RoleDef[];
   modules: Array<{ module: string; permissions: PermissionDef[] }>;
   currentUserId: string;
+  tenantId?: string;
+  initialRoleId?: string;
   onClose: () => void;
   onSaved: (user: AdminUser) => void;
 }) {
@@ -990,7 +1090,13 @@ function UserEditorModal({
   const [name, setName] = useState(user?.name ?? '');
   const [email, setEmail] = useState(user?.email ?? '');
   const [password, setPassword] = useState('');
-  const [roleId, setRoleId] = useState(user?.roleId ?? roles.find((r) => r.id === 'vendedor')?.id ?? roles[0]?.id ?? '');
+  const [roleId, setRoleId] = useState(
+    user?.roleId ??
+      (initialRoleId && roles.some((role) => role.id === initialRoleId) ? initialRoleId : undefined) ??
+      roles.find((r) => r.id === 'vendedor')?.id ??
+      roles[0]?.id ??
+      '',
+  );
   const [active, setActive] = useState(user?.active ?? true);
   const [allow, setAllow] = useState<Set<string>>(new Set(user?.overrides.allow ?? []));
   const [deny, setDeny] = useState<Set<string>>(new Set(user?.overrides.deny ?? []));
@@ -1072,6 +1178,7 @@ function UserEditorModal({
       email: email.trim().toLowerCase(),
       roleId,
       active,
+      ...(!isEdit && tenantId ? { tenantId } : {}),
       overrides: isSuperadmin
         ? { allow: [], deny: [] }
         : { allow: [...allow], deny: [...deny].filter((k) => !allow.has(k)) },

@@ -181,7 +181,7 @@ export function createTenant(input: Record<string, unknown>): Tenant {
     id: `tnt_${slug.replace(/-/g, '_')}_${crypto.randomBytes(3).toString('hex')}`,
     name,
     slug,
-    active: true,
+    active: input.active !== false,
     cartEnabled: input.cartEnabled === true,
     maxUsers,
     dailyCreditsPerUser,
@@ -233,6 +233,64 @@ export function updateTenantFeatures(id: string, input: Record<string, unknown>)
     throw new HttpError(422, 'Indica el estado del módulo de carrito.');
   }
   tenant.cartEnabled = input.cartEnabled === true;
+  tenant.updatedAt = new Date().toISOString();
+  persist();
+  return tenant;
+}
+
+export function updateTenant(id: string, input: Record<string, unknown>): Tenant {
+  const tenant = getTenant(id);
+  if (!tenant) throw new HttpError(404, 'Organización (tenant) no encontrada.');
+  let changed = false;
+  if (input.name !== undefined) {
+    const name = String(input.name ?? '').trim();
+    if (name.length < 2 || name.length > 80) throw new HttpError(422, 'El nombre de la organización debe tener entre 2 y 80 caracteres.');
+    if (name !== tenant.name) {
+      tenant.name = name;
+      changed = true;
+    }
+  }
+  if (input.slug !== undefined) {
+    const raw = String(input.slug ?? '').trim();
+    const slug = slugify(raw || tenant.name);
+    if (!slug) throw new HttpError(422, 'El identificador (slug) de la organización es inválido.');
+    if (store.tenants.some((item) => item.id !== tenant.id && item.slug === slug)) {
+      throw new HttpError(409, 'Ya existe una organización con ese identificador (slug).');
+    }
+    if (slug !== tenant.slug) {
+      tenant.slug = slug;
+      changed = true;
+    }
+  }
+  if (input.active !== undefined) {
+    const active = input.active === true;
+    if (active !== tenant.active) {
+      tenant.active = active;
+      changed = true;
+    }
+  }
+  if (input.cartEnabled !== undefined) {
+    const cartEnabled = input.cartEnabled === true;
+    if (cartEnabled !== tenant.cartEnabled) {
+      tenant.cartEnabled = cartEnabled;
+      changed = true;
+    }
+  }
+  if (input.maxUsers !== undefined) {
+    const maxUsers = parseMaxUsers(input.maxUsers, tenant.maxUsers);
+    if (maxUsers !== tenant.maxUsers) {
+      tenant.maxUsers = maxUsers;
+      changed = true;
+    }
+  }
+  if (input.dailyCreditsPerUser !== undefined) {
+    const dailyCredits = parseDailyCredits(input.dailyCreditsPerUser, tenant.dailyCreditsPerUser);
+    if (dailyCredits !== tenant.dailyCreditsPerUser) {
+      tenant.dailyCreditsPerUser = dailyCredits;
+      changed = true;
+    }
+  }
+  if (!changed) return tenant;
   tenant.updatedAt = new Date().toISOString();
   persist();
   return tenant;

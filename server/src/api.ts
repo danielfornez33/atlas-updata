@@ -14,6 +14,9 @@ import {
 import {
   catalogInfo,
   ensureCatalog,
+  getCatalogFacets,
+  getCatalogMasterFilterStats,
+  isCatalogCodeExcluded,
   lookupCodes,
   lookupCodesSync,
   lookupName,
@@ -51,6 +54,7 @@ import { buildOpenApiSpec } from './openapi.js';
 import * as ai from './ai.js';
 import * as aiHistory from './aiHistory.js';
 import * as sales from './sales.js';
+import * as masterFilter from './masterFilter.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
@@ -900,32 +904,11 @@ a{color:var(--green)}
     apiKeys.requireApiKey(['catalog:read']),
     rateLimit('v1-catalog-facets', 60, 60, 'facetas de catálogo API'),
     ah(async (req, res) => {
-      const state = await ensureCatalog();
       const segment = firstString(req.query.segmento);
-      if (segment === 'comercial') {
-        const items = state.items.filter((item) => isExplorerEntityType(item.tipo));
-        const tipoCounts = new Map<string, number>();
-        const estadoCounts = new Map<string, number>();
-        for (const item of items) {
-          const tipo = item.tipo || 'Sin clasificar';
-          const estado = item.estado || 'Sin estado';
-          tipoCounts.set(tipo, (tipoCounts.get(tipo) ?? 0) + 1);
-          estadoCounts.set(estado, (estadoCounts.get(estado) ?? 0) + 1);
-        }
-        res.json({
-          total: items.length,
-          fetchedAt: state.fetchedAt,
-          staleWarning: catalogInfo().staleWarning,
-          tipos: [...tipoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
-          estados: [...estadoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
-        });
-        return;
-      }
+      const facets = await getCatalogFacets(segment);
       res.json({
-        total: state.items.length,
-        fetchedAt: state.fetchedAt,
+        ...facets,
         staleWarning: catalogInfo().staleWarning,
-        ...state.facets,
       });
     }),
   );
@@ -1423,32 +1406,11 @@ a{color:var(--green)}
     auth.requireAnyPermission(ENTITY_PICKER_PERMISSIONS),
     rateLimit('catalog-facets', 30, 60, 'consultas de facetas'),
     ah(async (req, res) => {
-      const state = await ensureCatalog();
       const segment = firstString(req.query.segmento);
-      if (segment === 'comercial') {
-        const items = state.items.filter((item) => isExplorerEntityType(item.tipo));
-        const tipoCounts = new Map<string, number>();
-        const estadoCounts = new Map<string, number>();
-        for (const item of items) {
-          const tipo = item.tipo || 'Sin clasificar';
-          const estado = item.estado || 'Sin estado';
-          tipoCounts.set(tipo, (tipoCounts.get(tipo) ?? 0) + 1);
-          estadoCounts.set(estado, (estadoCounts.get(estado) ?? 0) + 1);
-        }
-        res.json({
-          total: items.length,
-          fetchedAt: state.fetchedAt,
-          staleWarning: catalogInfo().staleWarning,
-          tipos: [...tipoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
-          estados: [...estadoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count),
-        });
-        return;
-      }
+      const facets = await getCatalogFacets(segment);
       res.json({
-        total: state.items.length,
-        fetchedAt: state.fetchedAt,
+        ...facets,
         staleWarning: catalogInfo().staleWarning,
-        ...state.facets,
       });
     }),
   );
@@ -1519,8 +1481,12 @@ a{color:var(--green)}
     '/entities/:cod/intel',
     auth.requirePermission('companies.view'),
     ah(async (req, res) => {
+      const cod = String(req.params.cod);
+      if (isCatalogCodeExcluded(cod)) {
+        throw new workspace.HttpError(404, 'Entidad no disponible en el catálogo comercial.');
+      }
       const meses = intParam(req.query.meses, 12, 1, 24);
-      const intel = await buildIntel(String(req.params.cod), meses);
+      const intel = await buildIntel(cod, meses);
       res.json(intel);
     }),
   );
@@ -1858,6 +1824,53 @@ a{color:var(--green)}
       `Módulos de ${tenant.name} actualizados: carrito ${tenant.cartEnabled ? 'activado' : 'desactivado'}`,
     );
     res.json({ tenant });
+  });
+
+  router.get(
+    '/admin/catalog-filter',
+    canViewUsers,
+    ah(async (_req, res) => {
+      const config = masterFilter.getMasterFilter();
+      const stats = await getCatalogMasterFilterStats();
+      res.json({
+        config,
+        defaults: masterFilter.getSuggestedMasterFilter(),
+        stats,
+        catalog: catalogInfo(),
+        generatedAt: new Date().toISOString(),
+      });
+    }),
+  );
+
+  router.patch('/admin/catalog-filter', (req, res, next) => {
+    if (req.user!.roleId !== 'superadmin') {
+      next(new workspace.HttpError(403, 'Solo un superadministrador puede modificar el filtro maestro del catálogo.'));
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    for (const field of ['excludedTypes', 'excludeKeywords', 'excludedCodes'] as const) {
+      if (body[field] !== undefined && !Array.isArray(body[field])) {
+        next(new workspace.HttpError(422, `El campo ${field} debe ser una lista.`));
+        return;
+      }
+    }
+    const config = body.reset === true
+      ? masterFilter.resetMasterFilter(req.user!.name)
+      : masterFilter.updateMasterFilter(body, req.user!.name);
+    auth.recordAudit(
+      req.user!,
+      'catalog_filter.update',
+      `Filtro maestro ${config.enabled ? 'activo' : 'inactivo'}: ${config.excludedTypes.length} tipo(s), ${config.excludeKeywords.length} palabra(s), ${config.excludedCodes.length} código(s) excluidos`,
+    );
+    void getCatalogMasterFilterStats().then((stats) => {
+      res.json({
+        config,
+        defaults: masterFilter.getSuggestedMasterFilter(),
+        stats,
+        catalog: catalogInfo(),
+        generatedAt: new Date().toISOString(),
+      });
+    }).catch(next);
   });
 
   router.get('/admin/roles', canViewRoles, (_req, res) => {

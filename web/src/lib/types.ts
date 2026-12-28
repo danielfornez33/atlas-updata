@@ -2066,3 +2066,37 @@ export interface FieldInventoryImportResult {
   errors: Array<{ row: number; error: string }>;
   inventory: InventoryItem[];
 }
+
+/* ------------------- Filtro maestro de catálogo -------------------- */
+
+export interface CatalogMasterFilterConfig {
+  enabled: boolean;
+  excludedTypes: string[];
+  excludeKeywords: string[];
+  excludedCodes: string[];
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface CatalogMasterFilterStats {
+  totalEntities: number;
+  visibleEntities: number;
+  hiddenEntities: number;
+  hiddenByType: Array<{ tipo: string; count: number }>;
+  typeOptions: Array<{ value: string; count: number; selected: boolean }>;
+  hiddenSample: Array<{ cod_sicm: string; razon_social: string; tipo: string }>;
+}
+
+export interface CatalogFilterResponse {
+  config: CatalogMasterFilterConfig;
+  defaults: CatalogMasterFilterConfig;
+  stats: CatalogMasterFilterStats;
+  catalog?: {
+    count: number;
+    rawCount?: number;
+    hiddenCount?: number;
+    fetchedAt?: string | null;
+    staleWarning?: string | null;
+  };
+  generatedAt?: string;
+}

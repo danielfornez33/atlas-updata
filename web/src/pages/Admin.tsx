@@ -5,6 +5,7 @@ import {
   Building2,
   Check,
   Coins,
+  EyeOff,
   Lock,
   Pencil,
   Plug,
@@ -26,6 +27,7 @@ import { cn, errorMessage, fmtDate, timeAgo } from '../lib/format';
 import type { AdminTenant, AdminUser, AuditEntry, PermissionDef, RoleDef, RolesResponse, TenantLicense } from '../lib/types';
 import { AdminCredits } from '../components/AdminCredits';
 import { AdminOrganizations } from '../components/AdminOrganizations';
+import { AdminCatalogFilter } from '../components/AdminCatalogFilter';
 import { AdminIntegrations } from '../components/AdminIntegrations';
 import { AdminApi } from '../components/AdminApi';
 import {
@@ -39,7 +41,7 @@ import {
   StatCard,
 } from '../components/ui';
 
-type AdminTab = 'organizations' | 'users' | 'roles' | 'audit' | 'credits' | 'integrations' | 'api';
+type AdminTab = 'organizations' | 'users' | 'roles' | 'audit' | 'catalog' | 'credits' | 'integrations' | 'api';
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -107,6 +109,7 @@ const AUDIT_LABELS: Record<string, string> = {
   'tenant.update': 'Organización actualizada',
   'tenant.license_update': 'Licencia actualizada',
   'tenant.features_update': 'Módulos de organización actualizados',
+  'catalog_filter.update': 'Filtro maestro de catálogo actualizado',
   'api_key.create': 'Clave de API creada',
   'api_key.update': 'Clave de API actualizada',
   'api_key.rotate': 'Clave de API rotada',
@@ -157,6 +160,7 @@ export default function AdminPage() {
   const tabs = useMemo(() => {
     const list: Array<{ id: AdminTab; label: string; icon: typeof Users }> = [];
     if (isSuperadmin) list.push({ id: 'organizations', label: 'Organizaciones', icon: Building2 });
+    if (isSuperadmin) list.push({ id: 'catalog', label: 'Filtro maestro', icon: EyeOff });
     if (canUsers) list.push({ id: 'users', label: 'Usuarios', icon: Users });
     if (canViewRoles) list.push({ id: 'roles', label: 'Roles y permisos', icon: ShieldCheck });
     if (canAudit) list.push({ id: 'audit', label: 'Actividad', icon: Activity });
@@ -168,7 +172,7 @@ export default function AdminPage() {
 
   const initialTab = (() => {
     const value = searchParams.get('tab');
-    return value === 'organizations' || value === 'users' || value === 'roles' || value === 'audit' || value === 'credits' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
+    return value === 'organizations' || value === 'users' || value === 'roles' || value === 'audit' || value === 'catalog' || value === 'credits' || value === 'integrations' || value === 'api' ? (value as AdminTab) : null;
   })();
   const [tabChoice, setTabChoice] = useState<AdminTab | null>(initialTab);
   const activeTab: AdminTab = tabChoice && tabs.some((t) => t.id === tabChoice) ? tabChoice : (tabs[0]?.id ?? 'audit');
@@ -415,6 +419,7 @@ export default function AdminPage() {
         <AuditSection items={auditState.data?.items ?? []} loading={auditState.loading} error={auditState.error} reload={auditState.reload} />
       )}
 
+      {activeTab === 'catalog' && isSuperadmin && <AdminCatalogFilter toast={toast} />}
       {activeTab === 'credits' && <AdminCredits canManage={canManageCredits} toast={toast} />}
       {activeTab === 'integrations' && <AdminIntegrations canManage={canManageIntegrations} toast={toast} />}
       {activeTab === 'api' && <AdminApi canManage={canManageApiKeys} toast={toast} />}

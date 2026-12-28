@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sicmGet } from './source.js';
+import { getMasterFilter, getMasterFilterRevision, isExcludedByMasterFilter } from './masterFilter.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.resolve(__dirname, '../data');
@@ -50,6 +51,96 @@ let loading: Promise<CatalogState> | null = null;
 let lastError: string | null = null;
 let staleWarning: string | null = null;
 let lastSyncInfo: { fetchedAt: string; count: number; source: 'network' | 'disk' | 'stale' } | null = null;
+
+/* ------------------------------------------------------------------ */
+/* Filtro maestro: vistas visibles y facetas filtradas                  */
+/* ------------------------------------------------------------------ */
+
+let visibleItemsCache: { key: string; items: InternalEntity[] } | null = null;
+let facetsCache = new Map<string, { total: number; fetchedAt: string; tipos: Array<{ value: string; count: number }>; estados: Array<{ value: string; count: number }> }>();
+
+function getVisibleItems(catalog: CatalogState): InternalEntity[] {
+  const key = `${catalog.fetchedAt}|${getMasterFilterRevision()}`;
+  if (visibleItemsCache && visibleItemsCache.key === key) return visibleItemsCache.items;
+  const items = catalog.items.filter((item) => !isExcludedByMasterFilter(item));
+  visibleItemsCache = { key, items };
+  return items;
+}
+
+function buildFacets(catalog: CatalogState, segment?: string): { total: number; fetchedAt: string; tipos: Array<{ value: string; count: number }>; estados: Array<{ value: string; count: number }> } {
+  const key = `${catalog.fetchedAt}|${getMasterFilterRevision()}|${segment ?? 'all'}`;
+  const cached = facetsCache.get(key);
+  if (cached) return cached;
+  const items = getVisibleItems(catalog).filter((item) => (segment === 'comercial' ? isExplorerEntityType(item.tipo) : true));
+  const tipoCounts = new Map<string, number>();
+  const estadoCounts = new Map<string, number>();
+  for (const item of items) {
+    const tipo = item.tipo || 'Sin clasificar';
+    const estado = item.estado || 'Sin estado';
+    tipoCounts.set(tipo, (tipoCounts.get(tipo) ?? 0) + 1);
+    estadoCounts.set(estado, (estadoCounts.get(estado) ?? 0) + 1);
+  }
+  const result = {
+    total: items.length,
+    fetchedAt: catalog.fetchedAt,
+    tipos: [...tipoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count || a.value.localeCompare(b.value, 'es')),
+    estados: [...estadoCounts.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count || a.value.localeCompare(b.value, 'es')),
+  };
+  facetsCache.set(key, result);
+  if (facetsCache.size > 12) {
+    const first = facetsCache.keys().next().value;
+    if (first !== undefined) facetsCache.delete(first);
+  }
+  return result;
+}
+
+export async function getCatalogFacets(segment?: string) {
+  const catalog = await ensureCatalog();
+  return buildFacets(catalog, segment);
+}
+
+export interface CatalogMasterFilterStats {
+  totalEntities: number;
+  visibleEntities: number;
+  hiddenEntities: number;
+  hiddenByType: Array<{ tipo: string; count: number }>;
+  typeOptions: Array<{ value: string; count: number; selected: boolean }>;
+  hiddenSample: Array<{ cod_sicm: string; razon_social: string; tipo: string }>;
+}
+
+export async function getCatalogMasterFilterStats(): Promise<CatalogMasterFilterStats> {
+  const catalog = await ensureCatalog();
+  const filter = getMasterFilter();
+  const selectedTypes = new Set(filter.excludedTypes.map((value) => normalizeText(value)));
+  const typeCounts = new Map<string, number>();
+  const hiddenTypeCounts = new Map<string, number>();
+  const hiddenSample: Array<{ cod_sicm: string; razon_social: string; tipo: string }> = [];
+  let hidden = 0;
+  for (const item of catalog.items) {
+    const tipo = item.tipo?.trim() || 'Sin clasificar';
+    typeCounts.set(tipo, (typeCounts.get(tipo) ?? 0) + 1);
+    if (isExcludedByMasterFilter(item)) {
+      hidden += 1;
+      hiddenTypeCounts.set(tipo, (hiddenTypeCounts.get(tipo) ?? 0) + 1);
+      if (hiddenSample.length < 30) {
+        hiddenSample.push({ cod_sicm: item.cod_sicm, razon_social: item.razon_social, tipo });
+      }
+    }
+  }
+  return {
+    totalEntities: catalog.items.length,
+    visibleEntities: catalog.items.length - hidden,
+    hiddenEntities: hidden,
+    hiddenByType: [...hiddenTypeCounts.entries()]
+      .map(([tipo, count]) => ({ tipo, count }))
+      .sort((a, b) => b.count - a.count || a.tipo.localeCompare(b.tipo, 'es'))
+      .slice(0, 12),
+    typeOptions: [...typeCounts.entries()]
+      .map(([value, count]) => ({ value, count, selected: selectedTypes.has(normalizeText(value)) }))
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value, 'es')),
+    hiddenSample: hiddenSample.sort((a, b) => a.razon_social.localeCompare(b.razon_social, 'es')),
+  };
+}
 
 export function normalizeText(value: unknown): string {
   return String(value ?? '')
@@ -340,13 +431,15 @@ export function catalogInfo() {
   return {
     loaded: Boolean(state),
     loading: Boolean(loading),
-    count: state?.items.length ?? 0,
+    count: state ? getVisibleItems(state).length : 0,
+    rawCount: state?.items.length ?? 0,
+    hiddenCount: state ? state.items.length - getVisibleItems(state).length : 0,
     fetchedAt: state?.fetchedAt ?? lastSyncInfo?.fetchedAt ?? null,
     source: lastSyncInfo?.source ?? null,
     ttlMinutes: Math.round(CATALOG_TTL_MS / 60000),
     lastError,
     staleWarning,
-    facets: state?.facets ?? null,
+    facets: state ? buildFacets(state) : null,
   };
 }
 
@@ -414,7 +507,10 @@ export async function searchCatalog(params: CatalogSearchParams): Promise<Catalo
   const estado = params.estado?.trim();
 
   const commercialSegment = params.segmento === 'comercial';
-  const baseItems = commercialSegment ? catalog.items.filter((item) => isExplorerEntityType(item.tipo)) : catalog.items;
+  const visibleCatalogItems = getVisibleItems(catalog);
+  const baseItems = commercialSegment
+    ? visibleCatalogItems.filter((item) => isExplorerEntityType(item.tipo))
+    : visibleCatalogItems;
   let filtered: InternalEntity[];
   if (!tokens.length && !tipo && !estado) {
     filtered = baseItems;
@@ -473,10 +569,11 @@ function placeNorm(value: unknown): string {
 }
 
 function getPlaceIndex(catalog: CatalogState): CatalogPlaceIndex {
-  if (placeIndexCache && placeIndexCache.fetchedAt === catalog.fetchedAt) return placeIndexCache;
+  const indexKey = `${catalog.fetchedAt}|${getMasterFilterRevision()}`;
+  if (placeIndexCache && placeIndexCache.fetchedAt === indexKey) return placeIndexCache;
   const stateMap = new Map<string, { estado: string; count: number }>();
   const cityMap = new Map<string, { norm: string; ciudad: string; estado: string; count: number }>();
-  for (const item of catalog.items) {
+  for (const item of getVisibleItems(catalog)) {
     const estado = String(item.estado ?? '').trim();
     if (!estado || estado === 'Sin estado') continue;
     const estadoNorm = placeNorm(estado);
@@ -494,7 +591,7 @@ function getPlaceIndex(catalog: CatalogState): CatalogPlaceIndex {
     cityMap.set(key, cityEntry);
   }
   placeIndexCache = {
-    fetchedAt: catalog.fetchedAt,
+    fetchedAt: indexKey,
     states: [...stateMap.entries()].map(([norm, entry]) => ({ norm, estado: entry.estado, count: entry.count })),
     cities: [...cityMap.values()],
   };
@@ -543,7 +640,7 @@ export async function listCatalogAtLocation(location: CatalogLocationMatch): Pro
   const catalog = await ensureCatalog();
   const estadoNorm = placeNorm(location.estado);
   const ciudadNorm = location.ciudad ? placeNorm(location.ciudad) : null;
-  return catalog.items.filter(
+  return getVisibleItems(catalog).filter(
     (item) =>
       placeNorm(item.estado) === estadoNorm &&
       (ciudadNorm === null || placeNorm(item.ciudad) === ciudadNorm),
@@ -568,14 +665,16 @@ function isPharmacyTypeValue(tipo: unknown): boolean {
 
 export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
   const catalog = await ensureCatalog();
-  if (marketSummaryCache && marketSummaryCache.fetchedAt === catalog.fetchedAt) return marketSummaryCache.summary;
+  const summaryKey = `${catalog.fetchedAt}|${getMasterFilterRevision()}`;
+  if (marketSummaryCache && marketSummaryCache.fetchedAt === summaryKey) return marketSummaryCache.summary;
   const states = new Set<string>();
   const cities = new Set<string>();
   const typeCounts = new Map<string, number>();
   const stateStats = new Map<string, { estado: string; farmacias: number; totalEntidades: number }>();
   const cityStats = new Map<string, { ciudad: string; estado: string; farmacias: number; totalEntidades: number }>();
   let pharmacyEntities = 0;
-  for (const item of catalog.items) {
+  const visible = getVisibleItems(catalog);
+  for (const item of visible) {
     const tipo = item.tipo?.trim() || 'Sin clasificar';
     typeCounts.set(tipo, (typeCounts.get(tipo) ?? 0) + 1);
     const isPharmacy = isPharmacyTypeValue(tipo);
@@ -600,7 +699,7 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
     }
   }
   const summary: CatalogMarketSummary = {
-    totalEntities: catalog.items.length,
+    totalEntities: visible.length,
     pharmacyEntities,
     states: states.size,
     cities: cities.size,
@@ -621,7 +720,7 @@ export async function getCatalogMarketSummary(): Promise<CatalogMarketSummary> {
       )
       .slice(0, 8),
   };
-  marketSummaryCache = { fetchedAt: catalog.fetchedAt, summary };
+  marketSummaryCache = { fetchedAt: summaryKey, summary };
   return summary;
 }
 
@@ -683,7 +782,7 @@ export async function getCatalogTypeSummary(request: CatalogTypeRequest): Promis
   const stateMap = new Map<string, number>();
   const cityMap = new Map<string, { ciudad: string; estado: string; count: number }>();
   let total = 0;
-  for (const item of catalog.items) {
+  for (const item of getVisibleItems(catalog)) {
     const tipo = item.tipo?.trim() || 'Sin clasificar';
     if (!catalogTypeMatches(request.key, placeNorm(tipo))) continue;
     total += 1;
@@ -719,7 +818,12 @@ export async function getCatalogTypeSummary(request: CatalogTypeRequest): Promis
 
 export async function listCatalogPharmacies(): Promise<CatalogEntity[]> {
   const catalog = await ensureCatalog();
-  return catalog.items.filter((item) => isPharmacyTypeValue(item.tipo));
+  return getVisibleItems(catalog).filter((item) => isPharmacyTypeValue(item.tipo));
+}
+
+export async function listVisibleCatalogItems(): Promise<CatalogEntity[]> {
+  const catalog = await ensureCatalog();
+  return getVisibleItems(catalog).map(toPublicEntity);
 }
 
 export async function lookupCodes(codes: string[]): Promise<CatalogEntity[]> {
@@ -731,7 +835,7 @@ export async function lookupCodes(codes: string[]): Promise<CatalogEntity[]> {
     if (!code || seen.has(code)) continue;
     seen.add(code);
     const found = catalog.byCode.get(code);
-    if (found) result.push(found);
+    if (found && !isExcludedByMasterFilter(found)) result.push(found);
   }
   return result;
 }
@@ -745,14 +849,22 @@ export function lookupCodesSync(codes: string[]): CatalogEntity[] {
     if (!code || seen.has(code)) continue;
     seen.add(code);
     const found = state.byCode.get(code);
-    if (found) result.push(found);
+    if (found && !isExcludedByMasterFilter(found)) result.push(found);
   }
   return result;
 }
 
+export function isCatalogCodeExcluded(code: string | null | undefined): boolean {
+  if (!code || !state) return false;
+  const found = state.byCode.get(String(code));
+  return Boolean(found && isExcludedByMasterFilter(found));
+}
+
 export function lookupName(code: string | null | undefined): string | null {
   if (!code || !state) return null;
-  return state.byCode.get(String(code))?.razon_social ?? null;
+  const found = state.byCode.get(String(code));
+  if (!found || isExcludedByMasterFilter(found)) return null;
+  return found.razon_social ?? null;
 }
 
 /**
@@ -762,16 +874,24 @@ export function lookupName(code: string | null | undefined): string | null {
  */
 export function matchEntityCode(rif: string | null | undefined, name: string | null | undefined): string | null {
   if (!state) return null;
+  const visibleCode = (code: string | undefined): string | null => {
+    if (!code) return null;
+    const found = state!.byCode.get(code);
+    if (found && isExcludedByMasterFilter(found)) return null;
+    return code;
+  };
   const rifRaw = normalizeText(rif ?? '').replace(/\s+/g, '');
   if (rifRaw) {
     const digits = rifRaw.replace(/[^a-z0-9]/g, '');
     const found = state.byRif.get(rifRaw) ?? (digits ? state.byRif.get(digits) : undefined);
-    if (found) return found;
+    const visible = visibleCode(found);
+    if (visible) return visible;
   }
   const nameKey = normalizeText(name ?? '');
   if (nameKey) {
     const direct = state.byName.get(nameKey);
-    if (direct) return direct;
+    const visibleDirect = visibleCode(direct);
+    if (visibleDirect) return visibleDirect;
     // Coincidencia laxa: quita sufijos societarios habituales (C.A., S.A., etc.)
     const stripped = nameKey
       .replace(/\b(c\.?a|s\.?a|s\.?r\.?l|f\.?p|ca|sa)\b\.?/g, ' ')
@@ -780,7 +900,8 @@ export function matchEntityCode(rif: string | null | undefined, name: string | n
       .trim();
     if (stripped.length >= 6) {
       const loose = state.byLooseName.get(stripped);
-      if (loose) return loose;
+      const visibleLoose = visibleCode(loose);
+      if (visibleLoose) return visibleLoose;
     }
   }
   return null;

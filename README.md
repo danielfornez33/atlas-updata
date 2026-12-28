@@ -34,7 +34,7 @@ scoring, riesgo de cartera, alertas y trazabilidad de envíos), todo sobre una i
 | **Alertas & watchlist** | `/alertas` | Empresas vigiladas y constructor de reglas (score, caída de unidades, baja actividad, tier) con evaluación automática. |
 | **Explorador de envíos** | `/envios` | Consulta de un envío por número con trazabilidad completa (origen, destino, productos, lotes, cantidades) y explorador por rango de fechas/estatus, limitado a flujos entre actores comerciales autorizados. |
 | **Datos & cobertura** | `/datos` | Estado del recolector, cobertura analítica, distribuciones, telemetría de caché, gobernanza y advertencias metodológicas. |
-| **Administración** | `/admin` | Administración SaaS multi-tenant: **Organizaciones** (crear/editar empresa, licencia, estado y jerarquía Gerente → Supervisor → Vendedores), usuarios por organización, roles, matriz de permisos granulares, overrides individuales, cambio de contraseña, registro de actividad, **Licencias y créditos** e **Integraciones ERP** (conectores nativos Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One y SAP S/4HANA; credenciales cifradas, clave push, droguería origen, snapshot y estado de sincronización por organización). |
+| **Administración** | `/admin` | Administración SaaS multi-tenant: **Organizaciones** (crear/editar empresa, licencia, estado y jerarquía Gerente → Supervisor → Vendedores), **Filtro maestro de catálogo** (ocultar entidades gubernamentales o no comerciales por tipo, palabra clave o código), usuarios por organización, roles, matriz de permisos granulares, overrides individuales, cambio de contraseña, registro de actividad, **Licencias y créditos** e **Integraciones ERP** (conectores nativos Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One y SAP S/4HANA; credenciales cifradas, clave push, droguería origen, snapshot y estado de sincronización por organización). |
 
 Extras transversales:
 
@@ -220,6 +220,21 @@ elimina `server/data/auth.json`, `server/data/commerce.json`, `server/data/crm.j
 iniciarlo. La cartera de cada vendedor se arma con las oportunidades del CRM asignadas a
 su usuario, las listas compartidas, sus rutas y sus visitas. El snapshot ERP de demostración se regenera automáticamente al
 primer acceso.
+
+### Filtro maestro de catálogo configurable
+
+El superadministrador puede gestionar **Administración → Filtro maestro** para ocultar entidades que no representan una realidad
+comercial del mercado (por ejemplo entidades gubernamentales o programas como JIPANA/CONSALUD):
+
+- Interruptor global activado por defecto.
+- **Tipos de entidad excluidos** con conteos y buscador; por defecto: `Entes Gubernamentales`, `Programas`,
+  `Barrio Adentro Modulos Populares` y `Barrio Adentro CAT`.
+- **Palabras clave por razón social** (sin distinguir mayúsculas ni acentos); por defecto `JIPANA` y `CONSALUD`.
+- **Códigos de entidad excluidos** para ocultar registros puntuales.
+- Vista previa de entidades ocultas y conteo por tipo; cambios auditados como `catalog_filter.update`.
+- El filtro se aplica a búsquedas del Directorio, facetas, resumen de mercado, conteos y rankings del catálogo, detección de
+  ubicaciones, fichas de entidad, visitadores médicos, API v1 y contexto del asistente IA. No modifica el catálogo original
+  del proveedor ni los datos del ERP de las organizaciones.
 
 ### Multi-tenant por droguería
 
@@ -841,6 +856,7 @@ npm start       # sirve frontend + API en http://localhost:8787
 | `POST` | `/api/admin/integrations/erp/key`, `/demo`, `/pull` | Generar/rotar clave del tenant, restaurar snapshot demo y sincronizar desde un ERP configurado. |
 | `PUT/DELETE` | `/api/admin/integrations/erp/connections/:connector` | Guardar/eliminar configuración y credenciales cifradas de Odoo, WooCommerce, Magento, ERPNext, Dolibarr, SAP Business One o SAP S/4HANA para el tenant activo. |
 | `POST` | `/api/admin/integrations/erp/connections/:connector/test`, `/sync` | Probar la conexión guardada o sincronizar el ERP del tenant activo e ingestar su snapshot normalizado. |
+| `GET/PATCH` | `/api/admin/catalog-filter` | Consultar y actualizar el filtro maestro de catálogo (tipos, palabras clave y códigos excluidos; solo superadmin para modificar). |
 | `GET/POST` | `/api/admin/tenants` | Listar organizaciones (superadmin ve todas) y crear una nueva organización con `maxUsers` y `dailyCreditsPerUser` (solo superadmin). |
 | `PATCH` | `/api/admin/tenants/:id` | Editar nombre, slug, estado activo, licencia (`maxUsers`, `dailyCreditsPerUser`) y carrito opcional de una organización (solo superadmin). |
 | `PATCH` | `/api/admin/tenants/:id/license` | Ajustar `maxUsers` y `dailyCreditsPerUser` de una organización (solo superadmin). |

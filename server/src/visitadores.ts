@@ -1,11 +1,12 @@
 import { cached, cachedGet } from './source.js';
 import { localizePayload } from './localize.js';
 import {
-  ensureCatalog,
   isDistributionChannelType,
+  listVisibleCatalogItems,
   lookupCodesSync,
   type CatalogEntity,
 } from './catalog.js';
+import { getMasterFilterRevision } from './masterFilter.js';
 import { HttpError } from './workspace.js';
 
 /* ------------------------------------------------------------------ */
@@ -115,9 +116,8 @@ async function fetchScoresForCodes(codes: string[]): Promise<{ items: Map<string
 }
 
 export async function getVisitadoresRanking(): Promise<VisitadoresRanking> {
-  return cached('visitadores:ranking:v1', RANKING_TTL_MS, async () => {
-    const catalog = await ensureCatalog();
-    const visitadores = catalog.items.filter((item) => item.tipo === VISITADOR_TYPE);
+  return cached(`visitadores:ranking:v1:${getMasterFilterRevision()}`, RANKING_TTL_MS, async () => {
+    const visitadores = (await listVisibleCatalogItems()).filter((item) => item.tipo === VISITADOR_TYPE);
     if (!visitadores.length) {
       throw new HttpError(503, 'El catálogo no tiene visitadores médicos cargados.');
     }

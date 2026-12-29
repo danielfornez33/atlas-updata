@@ -227,9 +227,14 @@ El superadministrador puede gestionar **Administración → Filtro maestro** par
 comercial del mercado (por ejemplo entidades gubernamentales o programas como JIPANA/CONSALUD):
 
 - Interruptor global activado por defecto.
-- **Tipos de entidad excluidos** con conteos y buscador; por defecto: `Entes Gubernamentales`, `Programas`,
-  `Barrio Adentro Modulos Populares` y `Barrio Adentro CAT`.
-- **Palabras clave por razón social** (sin distinguir mayúsculas ni acentos); por defecto `JIPANA` y `CONSALUD`.
+- **Tipos de entidad excluidos** con conteos y buscador; por defecto incluye entes gubernamentales, programas, red pública
+  primaria y ambulatoria (`Consultorio Popular Tipo I/II/III`, `Consultorio Odontológico Popular`, `ASIC`, `CDI`,
+  `Ambulatorio Urbano`/`IVSS`, `Hospital IVSS Tipo I–IV`, `Barrio Adentro`), despachos oficiales, centros de vacunación,
+  centros de acopio, ópticas populares y salas de rehabilitación integral pública.
+- **Palabras clave por razón social** (sin distinguir mayúsculas ni acentos); por defecto `JIPANA`, `CONSALUD`,
+  ministerios, alcaldías, gobernaciones, gobierno, `IVSS`/`I.V.S.S`, `MPPS`, `MPPPS`, `INSALUD`, `IPASME`, `Barrio Adentro`,
+  `0800SALUDYA`, `Clínica Popular`, misiones sociales, hospitales/ambulatorios militares, organismos de seguridad y empresas
+  estatales, además de `PDVSA`, `CORPOELEC`, `CANTV` y `VENALUM`.
 - **Códigos de entidad excluidos** para ocultar registros puntuales.
 - Vista previa de entidades ocultas y conteo por tipo; cambios auditados como `catalog_filter.update`.
 - El filtro se aplica a búsquedas del Directorio, facetas, resumen de mercado, conteos y rankings del catálogo, detección de

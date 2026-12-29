@@ -56,6 +56,7 @@ import * as aiHistory from './aiHistory.js';
 import * as sales from './sales.js';
 import * as masterFilter from './masterFilter.js';
 import { getBusinessIntelligence } from './bi.js';
+import * as productMonitor from './productMonitor.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
@@ -1418,6 +1419,194 @@ a{color:var(--green)}
       const data = await getBusinessIntelligence({ range, meses, mode });
       res.json(data);
     }),
+  );
+
+  /* ---------------------- Monitor de productos -------------------- */
+  // Analítica nativa de productos sobre el snapshot ERP de la organización
+  // (precios, inventario, alertas, ventas, cobertura y descuentos) con
+  // contexto del mercado SICM. No consulta fuentes externas de terceros.
+
+  const canProductsMonitor = auth.requirePermission('products.view');
+  const monitorRange = (req: Request) => ({
+    desde: req.query.desde,
+    hasta: req.query.hasta,
+    dias: req.query.dias,
+  });
+
+  router.get(
+    '/product-monitor/summary',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    ah(async (req, res) => {
+      const tenantId = selectedTenantId(req);
+      const data = productMonitor.buildMonitorSummary(tenantId, monitorRange(req));
+      let market: {
+        topProducts: Array<{ producto: string; unidades: number; renglones: number }>;
+        methodology: string | null;
+        months: number;
+      } | null = null;
+      let marketWarning: string | null = null;
+      try {
+        const details = await cachedGet<{
+          top_productos?: Array<{ producto?: string; unidades?: number; renglones?: number }>;
+          methodology?: string;
+        }>('analytics/overview-details', { meses: 6 }, TTL.details);
+        market = {
+          topProducts: (details?.top_productos ?? []).slice(0, 8).map((row) => ({
+            producto: String(row.producto ?? '—'),
+            unidades: Number.isFinite(Number(row.unidades)) ? Number(row.unidades) : 0,
+            renglones: Number.isFinite(Number(row.renglones)) ? Number(row.renglones) : 0,
+          })),
+          methodology: typeof details?.methodology === 'string' ? details.methodology : null,
+          months: 6,
+        };
+      } catch (error) {
+        marketWarning = error instanceof Error ? error.message : 'No se pudo consultar el contexto de mercado.';
+      }
+      res.json({ ...data, market, marketWarning });
+    }),
+  );
+
+  router.get(
+    '/product-monitor/prices',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildPriceComparison(tenantId, {
+          ...monitorRange(req),
+          q: firstString(req.query.q),
+          categoria: firstString(req.query.categoria),
+          laboratorio: firstString(req.query.laboratorio),
+          canal: firstString(req.query.canal),
+          sort: firstString(req.query.sort),
+          dir: firstString(req.query.dir) === 'asc' ? 'asc' : 'desc',
+          page: intParam(req.query.page, 1, 1, 100000),
+          limit: intParam(req.query.limit, 10, 5, 100),
+        }),
+      );
+    },
+  );
+
+  router.get(
+    '/product-monitor/history',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildPriceHistory(tenantId, {
+          ...monitorRange(req),
+          sku: firstString(req.query.sku),
+          skus: firstString(req.query.skus),
+          canal: firstString(req.query.canal),
+        }),
+      );
+    },
+  );
+
+  router.get(
+    '/product-monitor/inventory',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildInventoryAlerts(tenantId, {
+          ...monitorRange(req),
+          estado: firstString(req.query.estado),
+          categoria: firstString(req.query.categoria),
+          laboratorio: firstString(req.query.laboratorio),
+          q: firstString(req.query.q),
+        }),
+      );
+    },
+  );
+
+  router.get(
+    '/product-monitor/price-alerts',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildPriceAlerts(tenantId, {
+          ...monitorRange(req),
+          umbral: req.query.umbral,
+          canal: firstString(req.query.canal),
+          q: firstString(req.query.q),
+        }),
+      );
+    },
+  );
+
+  router.get(
+    '/product-monitor/sales',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildSalesMonitor(tenantId, {
+          meses: req.query.meses,
+          canal: firstString(req.query.canal),
+          categoria: firstString(req.query.categoria),
+          laboratorio: firstString(req.query.laboratorio),
+          metrica: firstString(req.query.metrica) === 'unidades' ? 'unidades' : 'usd',
+        }),
+      );
+    },
+  );
+
+  router.get(
+    '/product-monitor/daily-sales',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildDailySales(tenantId, {
+          ...monitorRange(req),
+          gran: firstString(req.query.gran),
+          metrica: firstString(req.query.metrica),
+          canal: firstString(req.query.canal),
+          state: firstString(req.query.state),
+        }),
+      );
+    },
+  );
+
+  router.get(
+    '/product-monitor/scorecard',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildScorecard(tenantId, {
+          ...monitorRange(req),
+          canal: firstString(req.query.canal),
+        }),
+      );
+    },
+  );
+
+  router.get(
+    '/product-monitor/discounts',
+    canProductsMonitor,
+    rateLimit('product-monitor', 120, 60, 'consultas de monitor de productos'),
+    (req, res) => {
+      const tenantId = selectedTenantId(req);
+      res.json(
+        productMonitor.buildDiscounts(tenantId, {
+          ...monitorRange(req),
+          umbral: req.query.umbral,
+          canal: firstString(req.query.canal),
+          q: firstString(req.query.q),
+        }),
+      );
+    },
   );
 
   router.get(

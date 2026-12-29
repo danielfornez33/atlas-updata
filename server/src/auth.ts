@@ -33,6 +33,7 @@ export const PERMISSIONS: PermissionDef[] = [
   { key: 'opportunities.view', module: 'Inteligencia comercial', label: 'Ver oportunidades', description: 'Prospección por zona, share of wallet y cross-sell.' },
   { key: 'risk.view', module: 'Inteligencia comercial', label: 'Ver radar de riesgo', description: 'Resiliencia, nodos críticos, monopolio, churn y caídas.' },
   { key: 'compare.view', module: 'Inteligencia comercial', label: 'Usar comparador', description: 'Comparar hasta 4 empresas lado a lado.' },
+  { key: 'products.view', module: 'Inteligencia comercial', label: 'Ver monitor de productos', description: 'Precios, inventario, alertas, ventas y cobertura de productos sobre el ERP de la organización y el contexto de mercado.' },
 
   { key: 'crm.view', module: 'Operación', label: 'Ver CRM y listas', description: 'Consultar pipeline, agenda, actividades, rendimiento y listas.' },
   { key: 'crm.view_all', module: 'Operación', label: 'Ver CRM de todo el equipo', description: 'Ver y reasignar oportunidades y actividades de otros vendedores.' },
@@ -208,6 +209,7 @@ function defaultRoles(): RoleRecord[] {
     'companies.view',
     'opportunities.view',
     'compare.view',
+    'products.view',
     'crm.view',
     'crm.manage',
     'alerts.view',
@@ -341,6 +343,12 @@ function normalizeStore(input: unknown): AuthStore {
   if (superadmin) {
     superadmin.permissions = [...ALL_PERMISSIONS];
     superadmin.locked = true;
+  }
+  // Migración: incorpora el monitor de productos a los roles operativos existentes.
+  for (const role of store.roles) {
+    if ((role.id === 'gerente' || role.id === 'supervisor') && !role.permissions.includes('products.view')) {
+      role.permissions.push('products.view');
+    }
   }
   if (store.users.length === 0) store.users = seedUsers();
   for (const user of store.users) {

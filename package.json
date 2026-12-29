@@ -11,7 +11,8 @@
     "dev": "concurrently -n api,web -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w web\"",
     "build": "npm run build -w web",
     "start": "npm run start -w server",
-    "typecheck": "npm run typecheck -w server && npm run typecheck -w web"
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
+    "test": "tsx --test server/src/productMonitor.test.ts web/src/lib/productMonitor.test.ts"
   },
   "devDependencies": {
     "concurrently": "^9.2.1"

@@ -10,6 +10,7 @@ import {
   GitCompareArrows,
   LayoutDashboard,
   ListChecks,
+  PackageSearch,
   Route,
   ShieldAlert,
   ShoppingCart,
@@ -80,6 +81,14 @@ export const NAV_GROUPS: NavGroup[] = [
         description: 'Insights ejecutivos del mercado nacional de medicamentos y comportamiento del sector',
         keywords: 'bi inteligencia negocios mercado nacional medicamentos sector insights ejecutivo administrador',
         permission: ['admin.bi.view'],
+      },
+      {
+        to: '/monitor-productos',
+        label: 'Monitor de productos',
+        icon: PackageSearch,
+        description: 'Precios por canal, histórico, inventario, alertas, ventas, cobertura, scorecard y descuentos',
+        keywords: 'productos precios inventario alertas ventas diarias cobertura scorecard descuentos comparador historico monitor kpi',
+        permission: ['products.view'],
       },
       {
         to: '/empresas',

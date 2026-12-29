@@ -20,6 +20,7 @@ scoring, riesgo de cartera, alertas y trazabilidad de envíos), todo sobre una i
 | **Directorio de empresas** | `/empresas` | Explorador comercial con búsqueda y filtros por tipo/estado (solo actores comerciales autorizados), estado activo/inactivo por recepción de envíos (45 días), selección múltiple, exportación CSV, watchlist, comparador y listas. |
 | **Ficha 360** | `/empresas/:cod` | Datos maestros, señales operativas, score y benchmark por rol, tendencia, red de contrapartes, productos/proveedores, cartera y riesgo. |
 | **Inteligencia de negocios** | `/inteligencia-negocio` | Módulo ejecutivo **solo para el administrador** (`admin.bi.view`): insights automáticos del mercado nacional, evolución histórica, variación mensual/interanual, estacionalidad, líderes, productos, categorías, territorio, scores por tier, resiliencia, nodos críticos, monopolio por estado, composición del catálogo y exportación CSV de la serie. |
+| **Monitor de productos** | `/monitor-productos` | Analítica de productos sobre el snapshot ERP de la organización con contexto del mercado SICM: resumen ejecutivo, comparador de precios por canal/plaza, histórico de precios, inventario y cobertura, alertas de precio, monitor de ventas, ventas diarias, scorecard de canales y descuentos. |
 | **Screener** | `/screener` | Ranking filtrable por tier, estado, score y búsqueda; orden por volumen, frecuencia o contrapartes; exportación CSV. |
 | **Mapa de red** | `/red` | Grafo interactivo de relaciones proveedor/comprador con intensidad por envíos y tamaño por unidades. |
 | **Oportunidades** | `/oportunidades` | Prospección por zona, share of wallet y oportunidades de venta cruzada. |
@@ -415,6 +416,22 @@ Módulo ejecutivo en `/inteligencia-negocio`, protegido por el permiso `admin.bi
 - **Rangos**: 6M, 12M, 24M, histórico completo o rango personalizado `desde`/`hasta`; exportación CSV de la serie mensual.
 - **API**: `GET /api/bi/overview?meses=24` · `?rango=historico` · `?desde=YYYY-MM-DD&hasta=YYYY-MM-DD` (permiso `admin.bi.view`).
 - Los datos de mercado se cachean y se agregan en el servidor; respeta el filtro maestro de entidades para la sección de catálogo.
+
+## Monitor de productos (`/monitor-productos`)
+
+Módulo nativo de inteligencia de productos y canales, protegido por el permiso `products.view` (incluido por defecto en superadministrador, gerente y supervisor; configurable en Administración → Roles). Se alimenta del **snapshot ERP de la organización** (datos reales sincronizados o snapshot demo local claramente identificado) y complementa el resumen con el contexto de productos de mayor movimiento del mercado SICM.
+
+- **Resumen**: KPIs de ventas, unidades, clientes, margen, valor de inventario, quiebres/riesgo, exceso y venta en riesgo a 7 días; insights automáticos; evolución mensual de ventas; top productos, canales y clientes; alertas de inventario; próximos vencimientos; alertas de precio/descuentos y top productos del mercado.
+- **Comparador de precios**: matriz producto × canal/plaza con precio de lista, promedio ponderado, mínimo/máximo por plaza, dispersión, unidades y ventas; filtros por búsqueda, categoría, laboratorio y canal; orden por columnas y paginación.
+- **Histórico**: evolución de precio promedio y unidades por fecha para un producto, comparando canales/plazas, con selector de rango (30/90/180/365 días).
+- **Inventario y cobertura**: stock disponible, venta media diaria (últimos 30 días), cobertura en días, estados (sin stock, riesgo ≤ 7 días, normal, exceso ≥ 60 días, sin venta), bajo mínimo, valor de inventario, próximo vencimiento y venta en riesgo estimada.
+- **Alertas de precio**: cambios porcentuales del precio realizado por producto y canal frente al precio anterior, con umbral configurable y resumen de subidas/bajadas.
+- **Monitor de ventas**: serie mensual, variación vs período anterior equivalente, top productos, laboratorios, categorías, presentaciones y canales; métrica USD o unidades; filtros por canal, categoría y laboratorio.
+- **Ventas diarias**: granularidad día/semana/mes, gráfica apilada por canal con promedio móvil de 7 días, totales del rango, mejor período, canal líder, participación por estado/plaza y ranking de clientes/tiendas con sparkline y búsqueda.
+- **Scorecard de canales**: participación, crecimiento vs período anterior, clientes activos, pedidos, SKUs y ticket promedio por canal/plaza, con gráficas y tabla.
+- **Descuentos**: líneas de pedido con precio unitario por debajo del precio de lista según umbral, con ahorro otorgado y detalle por producto/cliente/canal.
+- **API**: `GET /api/product-monitor/summary`, `/prices`, `/history`, `/inventory`, `/price-alerts`, `/sales`, `/daily-sales`, `/scorecard` y `/discounts` (permiso `products.view`).
+- **Limitaciones**: los precios y el inventario corresponden a la operación de la organización en el snapshot ERP (no a precios de competidores); el snapshot demo se muestra claramente señalizado y se reemplaza al conectar el ERP. El contexto de mercado proviene de la analítica de envíos SICM disponible en Updata.
 
 ## Inteligencia de farmacias y tablero gerencial (droguerías)
 

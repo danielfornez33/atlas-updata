@@ -3,6 +3,8 @@ dist/
 .env
 server/.env
 server/data/
+# Referencia local de benchmark (no se versiona ni se usa en producción)
+intelifarma/
 *.log
 .DS_Store
 .vite/

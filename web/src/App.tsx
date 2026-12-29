@@ -19,6 +19,7 @@ import ComparadorPage from './pages/Comparador';
 import CrmPage from './pages/Crm';
 import MiDiaPage from './pages/MiDia';
 import PedidosPage from './pages/Pedidos';
+import InteligenciaNegocioPage from './pages/InteligenciaNegocio';
 import CampoPage from './pages/Campo';
 import DrogueriaPage from './pages/Drogueria';
 import GerenciaPage from './pages/Gerencia';
@@ -95,6 +96,7 @@ function AuthGate() {
           <Route path="alertas" element={<RequirePermission permission={['alerts.view', 'alerts.manage']}><AlertasPage /></RequirePermission>} />
           <Route path="envios" element={<RequirePermission permission="shipments.view"><EnviosPage /></RequirePermission>} />
           <Route path="datos" element={<RequirePermission permission="data.view"><DatosPage /></RequirePermission>} />
+          <Route path="inteligencia-negocio" element={<RequirePermission permission="admin.bi.view"><InteligenciaNegocioPage /></RequirePermission>} />
           <Route
             path="admin"
             element={

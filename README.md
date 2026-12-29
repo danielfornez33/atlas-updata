@@ -19,6 +19,7 @@ scoring, riesgo de cartera, alertas y trazabilidad de envíos), todo sobre una i
 | **Terminal de mercado** | `/` | KPIs del último mes, serie histórica completa (backfill 2015→2026), ventanas de 3/6/12/24 meses o rango de fechas personalizado, líderes del mercado, geografía, categorías y distribución de estatus. |
 | **Directorio de empresas** | `/empresas` | Explorador comercial con búsqueda y filtros por tipo/estado (solo actores comerciales autorizados), estado activo/inactivo por recepción de envíos (45 días), selección múltiple, exportación CSV, watchlist, comparador y listas. |
 | **Ficha 360** | `/empresas/:cod` | Datos maestros, señales operativas, score y benchmark por rol, tendencia, red de contrapartes, productos/proveedores, cartera y riesgo. |
+| **Inteligencia de negocios** | `/inteligencia-negocio` | Módulo ejecutivo **solo para el administrador** (`admin.bi.view`): insights automáticos del mercado nacional, evolución histórica, variación mensual/interanual, estacionalidad, líderes, productos, categorías, territorio, scores por tier, resiliencia, nodos críticos, monopolio por estado, composición del catálogo y exportación CSV de la serie. |
 | **Screener** | `/screener` | Ranking filtrable por tier, estado, score y búsqueda; orden por volumen, frecuencia o contrapartes; exportación CSV. |
 | **Mapa de red** | `/red` | Grafo interactivo de relaciones proveedor/comprador con intensidad por envíos y tamaño por unidades. |
 | **Oportunidades** | `/oportunidades` | Prospección por zona, share of wallet y oportunidades de venta cruzada. |
@@ -400,6 +401,20 @@ Los módulos locales funcionan aunque la organización no tenga un ERP conectado
 - **Ruteo inteligente y mapa**: la ruta automática prioriza cartera vencida/excedida, oportunidades abiertas y días sin visita, y ordena las paradas por cercanía GPS; el rutero muestra mapa SVG, ETA acumulado, distancia y clientes cercanos a la ruta.
 - **Productividad móvil**: dictado por voz (Web Speech API cuando está disponible), fotos con sello de cliente/fecha, firma del cliente adjunta como evidencia, notas de voz de hasta 30 s, importación CSV de prospectos y catálogo local, plantillas de WhatsApp en CRM, descarga `.ics` de actividades y PDF local de documentos.
 - **Notificaciones y coaching**: alertas por geocerca de visitas, comentarios de supervisión notificados al vendedor, cambios de estado de documentos locales notificados al vendedor, recordatorios diarios de agenda/atrasos por el programador y campana/push existente. El vendedor recibe un contexto propio en el asistente IA (agenda, cartera en riesgo, ruta, meta y cobranza propia) sin exponer cifras globales.
+
+## Inteligencia de negocios (solo administrador)
+
+Módulo ejecutivo en `/inteligencia-negocio`, protegido por el permiso `admin.bi.view` (asignado al superadministrador; no visible para gerente, supervisor ni vendedores):
+
+- **Resumen ejecutivo**: KPIs del período, insights automáticos con tono positivo/negativo/alerta y gráfica histórica de envíos, unidades o entidades activas.
+- **Mercado nacional**: serie mensual completa del rango, variación mes a mes, estacionalidad por mes calendario, tabla histórica y volúmenes totales de la fuente.
+- **Actores y productos**: top 20 proveedores, top 20 destinos, top 20 productos por unidades y mezcla por categorías.
+- **Riesgo y competencia**: distribución de scores/tiers para proveedores y compradores, resiliencia (HHI, dependencia crítica), nodos críticos y monopolio/dependencia por estado.
+- **Territorio y catálogo**: participación por estado, HHI geográfico, composición del catálogo visible, cobertura por estado/ciudad y efecto del filtro maestro.
+- **Datos y metodología**: cobertura, backfill, watermark, último refresco, distribución de estatus y tipos de entidad, notas metodológicas y trazabilidad.
+- **Rangos**: 6M, 12M, 24M, histórico completo o rango personalizado `desde`/`hasta`; exportación CSV de la serie mensual.
+- **API**: `GET /api/bi/overview?meses=24` · `?rango=historico` · `?desde=YYYY-MM-DD&hasta=YYYY-MM-DD` (permiso `admin.bi.view`).
+- Los datos de mercado se cachean y se agregan en el servidor; respeta el filtro maestro de entidades para la sección de catálogo.
 
 ## Inteligencia de farmacias y tablero gerencial (droguerías)
 

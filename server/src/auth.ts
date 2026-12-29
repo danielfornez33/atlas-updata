@@ -52,6 +52,7 @@ export const PERMISSIONS: PermissionDef[] = [
   { key: 'admin.users.manage', module: 'Administración', label: 'Gestionar usuarios', description: 'Crear, editar, desactivar o eliminar usuarios y sus permisos.' },
   { key: 'admin.roles.manage', module: 'Administración', label: 'Gestionar roles', description: 'Editar los permisos de los roles del sistema.' },
   { key: 'admin.audit.view', module: 'Administración', label: 'Ver registro de actividad', description: 'Consultar la auditoría de accesos y cambios.' },
+  { key: 'admin.bi.view', module: 'Administración', label: 'Ver inteligencia de negocios', description: 'Acceso al módulo ejecutivo de inteligencia de negocios del mercado nacional de medicamentos.' },
   { key: 'admin.credits.view', module: 'Administración', label: 'Ver licencia y consumo', description: 'Consultar la licencia de la organización, usuarios activos, consumo diario de créditos y salvaguardas.' },
   { key: 'admin.credits.manage', module: 'Administración', label: 'Gestionar créditos y tarifas', description: 'Reiniciar el consumo diario de créditos y ajustar las tarifas de datos. La licencia solo la edita el superadministrador.' },
   { key: 'admin.integrations.view', module: 'Administración', label: 'Ver integraciones ERP', description: 'Consultar el estado de la integración con el ERP de la droguería, origen configurado y metadatos del snapshot.' },

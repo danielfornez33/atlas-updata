@@ -2100,3 +2100,193 @@ export interface CatalogFilterResponse {
   };
   generatedAt?: string;
 }
+
+/* ------------------- Inteligencia de negocios ---------------------- */
+
+export interface BiInsight {
+  id: string;
+  category: string;
+  title: string;
+  detail: string;
+  tone: 'positive' | 'negative' | 'warning' | 'neutral';
+  value?: string;
+}
+
+export interface BiSeriesMonth {
+  month: string;
+  envios: number;
+  unidades: number;
+  entidades_origen: number;
+  entidades_destino: number;
+}
+
+export interface BiEntityRow {
+  cod_entidad?: string;
+  razon_social: string;
+  estado?: string | null;
+  unidades: number;
+  envios?: number;
+  sharePct?: number;
+}
+
+export interface BiProductRow {
+  producto: string;
+  unidades: number;
+  renglones: number;
+  envios?: number;
+  sharePct?: number;
+}
+
+export interface BiGeoRow {
+  estado: string;
+  unidades: number;
+  envios?: number;
+  sharePct?: number;
+}
+
+export interface BiCategoryRow {
+  categoria: string;
+  unidades: number;
+  envios?: number;
+  sharePct?: number;
+}
+
+export interface BiScoreRow {
+  cod_entidad: string;
+  razon_social: string;
+  estado: string;
+  rol: Role;
+  tier: string;
+  tier_label: string;
+  score: number;
+  percentil: number;
+  total_envios: number;
+  total_unidades: number;
+  contrapartes: number;
+  meses: number;
+  primera: string;
+  ultima: string;
+}
+
+export interface BiScoresSummary {
+  role: Role;
+  analyzed: number;
+  total: number;
+  avgScore: number | null;
+  tierCounts: Array<{ tier: string; count: number }>;
+  top: BiScoreRow[];
+}
+
+export interface BiRiskNode {
+  cod_entidad: string;
+  razon_social: string;
+  estado: string;
+  n_proveedores?: number;
+  hhi?: number;
+  top_share?: number;
+  unidades?: number;
+  farmacias_exclusivas?: number;
+}
+
+export interface BiMonopolioState {
+  estado: string;
+  farmacias: number;
+  con_un_solo_proveedor: number;
+  proveedores_promedio: number;
+  singleProviderPct: number;
+}
+
+export interface BiResponse {
+  mode: 'meses' | 'historico' | 'custom';
+  meses: number;
+  range: { desde: string; hasta: string } | null;
+  generatedAt: string;
+  analyticsStatus: AnalyticsStatus | null;
+  resumen: Resumen | null;
+  sourceSummary: {
+    envios: number;
+    detalle: number;
+    entidades: number;
+    fecha_min: string;
+    fecha_max: string;
+    distribucion_estatus: Array<{ estatus: string; n: number }>;
+    distribucion_tipos: Array<{ tipo: string; n: number }>;
+  } | null;
+  overview: {
+    series: OverviewSeriesRow[];
+    range?: { desde?: string; hasta?: string } | null;
+    metadata?: MetaInfo | null;
+  } | null;
+  details: {
+    ORIGEN: OverviewDetails | null;
+    DESTINO: OverviewDetails | null;
+  };
+  digest: {
+    seriesStats: {
+      monthCount: number;
+      latest: BiSeriesMonth | null;
+      prev: BiSeriesMonth | null;
+      yoy: BiSeriesMonth | null;
+      latestChangePct: number | null;
+      latestUnitsChangePct: number | null;
+      yoyChangePct: number | null;
+      last3AvgEnvios: number;
+      prev3AvgEnvios: number;
+      momentumPct: number | null;
+      totalEnvios: number;
+      totalUnidades: number;
+      avgEnviosPerMonth: number;
+      avgUnidadesPerMonth: number;
+      peak: BiSeriesMonth | null;
+      trough: BiSeriesMonth | null;
+    };
+    leaders: {
+      topDroguerias: BiEntityRow[];
+      topFarmacias: BiEntityRow[];
+      topProductos: BiProductRow[];
+      geografia: BiGeoRow[];
+      categorias: BiCategoryRow[];
+      topDrogueriasSharePct: number | null;
+      topFarmaciasSharePct: number | null;
+      geographyHhi: number | null;
+    };
+    scores: {
+      ORIGEN: BiScoresSummary;
+      DESTINO: BiScoresSummary;
+    };
+    risk: {
+      resiliencia: {
+        total: number;
+        analyzed: number;
+        avgHhi: number | null;
+        criticalCount: number;
+        avgProviders: number | null;
+        topRisk: BiRiskNode[];
+        methodology: string;
+      };
+      nodosCriticos: {
+        total: number;
+        analyzed: number;
+        top: BiRiskNode[];
+        methodology: string;
+      };
+      monopolio: {
+        total: number;
+        states: BiMonopolioState[];
+        methodology: string;
+      };
+    };
+    catalog: {
+      totalEntities: number;
+      pharmacyEntities: number;
+      states: number;
+      cities: number;
+      topTypes: Array<{ tipo: string; count: number }>;
+      topStatesByPharmacies: Array<{ estado: string; farmacias: number; totalEntidades: number }>;
+      topCitiesByPharmacies: Array<{ ciudad: string; estado: string; farmacias: number; totalEntidades: number }>;
+      rawEntities?: number;
+      hiddenEntities?: number;
+    } | null;
+    insights: BiInsight[];
+  };
+}

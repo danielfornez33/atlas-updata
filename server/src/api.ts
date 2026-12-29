@@ -55,6 +55,7 @@ import * as ai from './ai.js';
 import * as aiHistory from './aiHistory.js';
 import * as sales from './sales.js';
 import * as masterFilter from './masterFilter.js';
+import { getBusinessIntelligence } from './bi.js';
 import { attachEntityActivity } from './activity.js';
 import { getConnector, listConnectorDefs } from './connectors/index.js';
 
@@ -1374,6 +1375,48 @@ a{color:var(--green)}
         details: { ORIGEN: detailsOrigen, DESTINO: detailsDestino },
         generatedAt: new Date().toISOString(),
       });
+    }),
+  );
+
+  router.get(
+    '/bi/overview',
+    auth.requirePermission('admin.bi.view'),
+    ah(async (req, res) => {
+      const meses = intParam(req.query.meses, 24, 1, 60);
+      const rangoRaw = typeof req.query.rango === 'string' ? req.query.rango.trim().toLowerCase() : '';
+      const wantsHistorico = ['historico', 'histórico', 'all', 'todo'].includes(rangoRaw);
+      const desdeRaw = typeof req.query.desde === 'string' ? req.query.desde.trim() : '';
+      const hastaRaw = typeof req.query.hasta === 'string' ? req.query.hasta.trim() : '';
+      let range: { desde: string; hasta: string } | null = null;
+      let mode: 'meses' | 'historico' | 'custom' = 'meses';
+      if (wantsHistorico) {
+        const status = await cachedGet<{ coverage?: { desde?: string; hasta?: string } }>(
+          'analytics/status',
+          {},
+          TTL.status,
+        ).catch(() => null);
+        const desde = typeof status?.coverage?.desde === 'string' ? status.coverage.desde.slice(0, 10) : '';
+        const hasta = typeof status?.coverage?.hasta === 'string' ? status.coverage.hasta.slice(0, 10) : '';
+        if (!desde || !hasta) {
+          throw new workspace.HttpError(
+            503,
+            'La fuente no reportó el rango de cobertura histórico. Intenta de nuevo o selecciona fechas manualmente.',
+          );
+        }
+        range = { desde, hasta };
+        mode = 'historico';
+      } else if (desdeRaw || hastaRaw) {
+        if (!desdeRaw || !hastaRaw) {
+          throw new workspace.HttpError(422, 'Indica desde y hasta con formato AAAA-MM-DD para consultar un rango histórico.');
+        }
+        const desde = parseIsoDay(desdeRaw, 'Desde');
+        const hasta = parseIsoDay(hastaRaw, 'Hasta');
+        if (desde > hasta) throw new workspace.HttpError(422, 'El rango histórico es inválido: desde no puede ser posterior a hasta.');
+        range = { desde, hasta };
+        mode = 'custom';
+      }
+      const data = await getBusinessIntelligence({ range, meses, mode });
+      res.json(data);
     }),
   );
 

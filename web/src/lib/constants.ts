@@ -1,4 +1,5 @@
 import {
+  BarChart3,
   BellRing,
   Briefcase,
   Building2,
@@ -194,6 +195,14 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     title: 'Administración',
     items: [
+      {
+        to: '/inteligencia-negocio',
+        label: 'Inteligencia de negocios',
+        icon: BarChart3,
+        description: 'Insights ejecutivos del mercado nacional de medicamentos y comportamiento del sector',
+        keywords: 'bi inteligencia negocios mercado nacional medicamentos sector insights ejecutivo administrador',
+        permission: ['admin.bi.view'],
+      },
       {
         to: '/admin',
         label: 'Administración',

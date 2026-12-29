@@ -90,6 +90,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (permission?: string | string[] | null) => {
       if (!permission) return true;
       if (!user) return false;
+      if (user.roleId === 'superadmin') return true;
       const required = Array.isArray(permission) ? permission : [permission];
       if (required.length === 0) return true;
       return required.some((key) => user.permissions.includes(key));
